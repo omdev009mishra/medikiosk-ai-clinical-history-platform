@@ -1,4 +1,5 @@
 // Web Speech Recognition, MediaRecorder, AudioContext VAD & Speech Services for MediKiosk
+import { speakText, stopTextToSpeech } from './textToSpeech';
 
 export const SILENCE_DURATION = 1800; // 1.8 seconds of silence after speech to stop recording
 export const SPEECH_THRESHOLD = 0.018; // Calibrated RMS audio energy threshold for reliable speech detection
@@ -61,28 +62,23 @@ export class SpeechService {
     return rec;
   }
 
-  static speak(text: string, lang: 'hi' | 'en' = 'hi', onEnd?: () => void) {
-    if (!this.synth) return;
+  static speak(text: string, lang: string = 'hi', onEnd?: () => void) {
+    // Cancel any prior speech synthesis or audio playback
+    this.stopSpeaking();
 
-    this.synth.cancel();
-
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = lang === 'hi' ? 'hi-IN' : 'en-US';
-    utterance.rate = 0.95;
-    utterance.pitch = 1.0;
-
-    if (onEnd) {
-      utterance.onend = onEnd;
-      utterance.onerror = onEnd;
-    }
-
-    this.synth.speak(utterance);
+    // Leverage MediKiosk neural voice synthesis with Indian English and Hindi prioritization
+    speakText(text, lang)
+      .then(() => {
+        if (onEnd) onEnd();
+      })
+      .catch((err) => {
+        console.warn('[MediKiosk SpeechService] Synthesis ended or error:', err);
+        if (onEnd) onEnd();
+      });
   }
 
   static stopSpeaking() {
-    if (this.synth) {
-      this.synth.cancel();
-    }
+    stopTextToSpeech();
   }
 
   static stop() {

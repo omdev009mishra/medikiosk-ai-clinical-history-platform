@@ -25,7 +25,7 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
   onClose,
   onSuccess,
 }) => {
-  const [pin, setPin] = useState<string>('9999');
+  const [pin, setPin] = useState<string>('');
   const [error, setError] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(false);
 
@@ -36,7 +36,7 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
     setError('');
 
     if (!pin || pin.length < 4) {
-      setError('Please enter 4-digit Administrator Key (Default: 9999)');
+      setError('Please enter your Administrator Security Key');
       return;
     }
 
@@ -46,7 +46,7 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
       if (res.success && res.admin) {
         onSuccess(res.admin);
       } else {
-        setError(res.error?.message || 'Invalid Administrator Security PIN. (Default: 9999)');
+        setError(res.error?.message || 'Invalid Administrator Security PIN.');
       }
     } catch (err: any) {
       setError(err.message || 'Authentication failed');
@@ -111,7 +111,7 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
                 Administrator Security PIN
               </label>
               <span className="text-[11px] text-slate-500">
-                Demo Key: <strong>9999</strong>
+                Authorized Personnel Only
               </span>
             </div>
             <div className="relative">
@@ -123,7 +123,7 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
                   setPin(e.target.value);
                   setError('');
                 }}
-                placeholder="Enter 4-digit Master PIN (9999)"
+                placeholder="Enter Administrator Security Key"
                 className="w-full px-4 py-3 bg-white border-2 border-slate-200 rounded-2xl text-base font-mono tracking-widest focus:border-amber-600 focus:ring-2 focus:ring-amber-600/20 focus:outline-hidden"
               />
               <button

@@ -14,28 +14,69 @@ import {
 const configuredApiOrigin = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
 const API_BASE = configuredApiOrigin ? `${configuredApiOrigin}/api` : '/api';
 
-// Cross-origin Cloud Run API calls need cookies for the existing auth session.
-const apiFetch = (input: RequestInfo | URL, init: RequestInit = {}) =>
-  fetch(input, { ...init, credentials: 'include' });
+let activeAuthToken: string | null = null;
+if (typeof window !== 'undefined' && window.sessionStorage) {
+  activeAuthToken = window.sessionStorage.getItem('medikiosk_auth_token');
+}
+
+export function setApiAuthToken(token: string | null): void {
+  activeAuthToken = token;
+  if (typeof window !== 'undefined' && window.sessionStorage) {
+    if (token) {
+      window.sessionStorage.setItem('medikiosk_auth_token', token);
+    } else {
+      window.sessionStorage.removeItem('medikiosk_auth_token');
+    }
+  }
+}
+
+export function getApiAuthToken(): string | null {
+  return activeAuthToken;
+}
+
+// Cross-origin Cloud Run API calls need credentials (cookies) and Bearer auth header
+const apiFetch = (input: RequestInfo | URL, init: RequestInit = {}) => {
+  const headers = new Headers(init.headers || {});
+  if (activeAuthToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${activeAuthToken}`);
+  }
+  return fetch(input, { ...init, headers, credentials: 'include' });
+};
 
 export const api = {
   // Auth
-  async loginDoctor(pin: string = '1234', doctorId: string = 'DOC_DR_VERMA') {
+  async loginDoctor(pin: string, doctorId: string = 'DOC_DR_VERMA') {
     const res = await apiFetch(`${API_BASE}/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ role: 'DOCTOR', pin, doctorId }),
     });
-    return res.json();
+    const data = await res.json();
+    if (data.success && data.token) {
+      setApiAuthToken(data.token);
+    }
+    return data;
   },
 
-  async loginAdmin(pin: string = '9999'): Promise<{ success: boolean; token?: string; admin?: AdminUser; error?: { message: string } }> {
+  async loginAdmin(pin: string): Promise<{ success: boolean; token?: string; admin?: AdminUser; error?: { message: string } }> {
     const res = await apiFetch(`${API_BASE}/auth/admin/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ pin }),
     });
-    return res.json();
+    const data = await res.json();
+    if (data.success && data.token) {
+      setApiAuthToken(data.token);
+    }
+    return data;
+  },
+
+  async logout(): Promise<void> {
+    try {
+      await apiFetch(`${API_BASE}/auth/logout`, { method: 'POST' });
+    } finally {
+      setApiAuthToken(null);
+    }
   },
 
   // Healthcare Professionals & HPR Registry (Admin)

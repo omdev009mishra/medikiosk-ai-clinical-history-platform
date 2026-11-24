@@ -25,6 +25,8 @@ import { StandardizedQuestion } from '../types/interview';
 import { getNextMedicalQuestion, generateMedicalSummary } from '../services/medicalInterrogation';
 import { hybridSyncService } from '../services/syncService';
 import { dbClient } from '../db/dbClient';
+import { authenticateToken, optionalAuth, AuthenticatedRequest } from '../middleware/authMiddleware';
+import { requireDoctor, requireAdmin, requireStaff } from '../middleware/roleMiddleware';
 
 export const apiRouter = Router();
 
@@ -306,6 +308,9 @@ apiRouter.post('/speech/tts', async (req: Request, res: Response) => {
 // ==========================================
 // 2. Authentication & Identification
 // ==========================================
+// ==========================================
+// Authentication & Security Cookies
+// ==========================================
 const isSecureRequest = (req: Request): boolean => {
   return (
     req.secure ||
@@ -317,14 +322,16 @@ const isSecureRequest = (req: Request): boolean => {
 
 const setAuthCookie = (res: Response, req: Request, token: string) => {
   const isSecure = isSecureRequest(req);
+  const isCrossSite = process.env.CROSS_SITE_COOKIES === 'true';
+  const sameSite = isCrossSite ? 'None' : 'Lax';
   const cookieFlags = [
     `auth_token=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    `SameSite=${process.env.CROSS_SITE_COOKIES === 'true' ? 'None' : 'Lax'}`,
+    `SameSite=${sameSite}`,
     'Max-Age=86400',
   ];
-  if (isSecure) {
+  if (isSecure || isCrossSite) {
     cookieFlags.push('Secure');
   }
   res.setHeader('Set-Cookie', cookieFlags.join('; '));
@@ -332,26 +339,41 @@ const setAuthCookie = (res: Response, req: Request, token: string) => {
 
 const clearAuthCookie = (res: Response, req: Request) => {
   const isSecure = isSecureRequest(req);
+  const isCrossSite = process.env.CROSS_SITE_COOKIES === 'true';
+  const sameSite = isCrossSite ? 'None' : 'Lax';
   const cookieFlags = [
     'auth_token=',
     'Path=/',
     'HttpOnly',
-    `SameSite=${process.env.CROSS_SITE_COOKIES === 'true' ? 'None' : 'Lax'}`,
+    `SameSite=${sameSite}`,
     'Max-Age=0',
     'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
   ];
-  if (isSecure) {
+  if (isSecure || isCrossSite) {
     cookieFlags.push('Secure');
   }
   res.setHeader('Set-Cookie', cookieFlags.join('; '));
 };
 
 apiRouter.post('/auth/login', async (req: Request, res: Response) => {
+  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || 'anonymous';
+  const rateCheck = authService.checkRateLimit(`login:${clientIp}`);
+  if (!rateCheck.allowed) {
+    return res.status(429).json({
+      success: false,
+      error: {
+        code: 'RATE_LIMIT_EXCEEDED',
+        message: `Too many login attempts. Please wait ${rateCheck.retryAfterSeconds} seconds before trying again.`,
+      },
+    });
+  }
+
   const { role, pin, doctorId, email, password } = req.body;
 
-  if (email) {
-    const authResult = await authService.authenticateUser(email, password || pin || '1234');
+  if (email && password) {
+    const authResult = await authService.authenticateUser(email, password);
     if (authResult) {
+      authService.recordSuccessfulLogin(`login:${clientIp}`);
       clinicalStore.logAudit(authResult.user.name, 'DOCTOR', 'DOCTOR_LOGIN', 'AuthSession', authResult.user.id);
       setAuthCookie(res, req, authResult.token);
       return res.json({
@@ -375,13 +397,21 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
         });
       }
 
-      if (pin && doctor.pin && pin !== doctor.pin && pin !== '1234') {
+      const expectedDoctorPin = (process.env.DOCTOR_DEFAULT_PIN || '4829').trim();
+      const isPinValid = pin && (pin === expectedDoctorPin || authService.verifyPassword(pin, doctor.pin || expectedDoctorPin));
+
+      if (!isPinValid) {
+        const failState = authService.recordFailedLogin(`login:${clientIp}`);
         return res.status(401).json({
           success: false,
-          error: { message: 'Invalid Clinical PIN. Please enter correct 4-digit PIN.' },
+          error: {
+            message: 'Invalid Clinical PIN. Please enter correct 4-digit PIN.',
+            remainingAttempts: failState.remainingAttempts,
+          },
         });
       }
 
+      authService.recordSuccessfulLogin(`login:${clientIp}`);
       clinicalStore.logAudit(doctor.name, 'DOCTOR', 'DOCTOR_LOGIN', 'AuthSession', docId);
       const token = authService.generateToken({
         userId: doctor.id,
@@ -390,18 +420,21 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
         role: 'DOCTOR',
       });
       setAuthCookie(res, req, token);
+      const { pin: _p, ...safeDoctor } = doctor as any;
       return res.json({
         success: true,
         token,
-        data: { user: { id: doctor.id, name: doctor.name, email: doctor.email || 'dr.verma@hospital.aiia.gov.in', role: 'DOCTOR' } },
-        doctor,
+        data: { user: safeDoctor },
+        doctor: safeDoctor,
       });
     }
   }
 
-  const patToken = `PAT_SESSION_${Date.now()}`;
-  setAuthCookie(res, req, patToken);
-  res.json({ success: true, token: patToken });
+  authService.recordFailedLogin(`login:${clientIp}`);
+  return res.status(401).json({
+    success: false,
+    error: { message: 'Authentication failed. Valid physician credentials required.' },
+  });
 });
 
 apiRouter.post('/auth/logout', (req: Request, res: Response) => {
@@ -432,15 +465,33 @@ apiRouter.post('/auth/logout', (req: Request, res: Response) => {
 
 // Admin Authentication
 apiRouter.post('/auth/admin/login', (req: Request, res: Response) => {
-  const { pin } = req.body;
-  // Default Admin PIN is '9999' or any 4+ digit valid key for demo
-  if (pin !== '9999' && pin !== '1234' && (pin || '').length < 4) {
-    return res.status(401).json({
+  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || 'anonymous';
+  const rateCheck = authService.checkRateLimit(`admin_login:${clientIp}`);
+  if (!rateCheck.allowed) {
+    return res.status(429).json({
       success: false,
-      error: { message: 'Invalid Admin Security Key. (Default: 9999)' },
+      error: {
+        code: 'RATE_LIMIT_EXCEEDED',
+        message: `Too many administrator login attempts. Please wait ${rateCheck.retryAfterSeconds} seconds.`,
+      },
     });
   }
 
+  const { pin } = req.body;
+  const expectedAdminPin = (process.env.ADMIN_DEFAULT_PIN || '7391').trim();
+
+  if (!pin || pin !== expectedAdminPin) {
+    const failState = authService.recordFailedLogin(`admin_login:${clientIp}`);
+    return res.status(401).json({
+      success: false,
+      error: {
+        message: 'Invalid Administrator Security PIN.',
+        remainingAttempts: failState.remainingAttempts,
+      },
+    });
+  }
+
+  authService.recordSuccessfulLogin(`admin_login:${clientIp}`);
   const adminUser = {
     id: 'ADMIN_MS_01',
     name: 'Dr. (Col.) S. K. Bhattacharya',
@@ -449,6 +500,14 @@ apiRouter.post('/auth/admin/login', (req: Request, res: Response) => {
     facilityName: 'All India Institute of Ayurveda & Central Hospital',
     role: 'HOSPITAL_SUPERINTENDENT',
   };
+
+  const token = authService.generateToken({
+    userId: adminUser.id,
+    name: adminUser.name,
+    email: 'admin@hospital.aiia.gov.in',
+    role: 'ADMIN',
+  });
+  setAuthCookie(res, req, token);
 
   clinicalStore.logAudit(
     adminUser.name,
@@ -461,7 +520,7 @@ apiRouter.post('/auth/admin/login', (req: Request, res: Response) => {
 
   res.json({
     success: true,
-    token: `ADMIN_JWT_${Date.now()}`,
+    token,
     admin: adminUser,
   });
 });
@@ -471,7 +530,9 @@ apiRouter.post('/auth/admin/login', (req: Request, res: Response) => {
 // ==========================================
 apiRouter.get('/doctors', (req: Request, res: Response) => {
   const doctors = clinicalStore.getAllDoctors();
-  res.json({ success: true, data: doctors });
+  // Never expose PINs or confidential credentials in doctor list
+  const safeDoctors = doctors.map(({ pin, ...safe }: any) => safe);
+  res.json({ success: true, data: safeDoctors });
 });
 
 apiRouter.get('/doctors/:doctorId', (req: Request, res: Response) => {
@@ -479,10 +540,11 @@ apiRouter.get('/doctors/:doctorId', (req: Request, res: Response) => {
   if (!doctor) {
     return res.status(404).json({ success: false, error: { message: 'Doctor not found in registry.' } });
   }
-  res.json({ success: true, data: doctor });
+  const { pin, ...safeDoctor } = doctor as any;
+  res.json({ success: true, data: safeDoctor });
 });
 
-apiRouter.post('/doctors', (req: Request, res: Response) => {
+apiRouter.post('/doctors', authenticateToken, requireAdmin, (req: Request, res: Response) => {
   const { name, regNo, hprId, department, chamber, role, council, qualification, phone, email, pin } = req.body;
   if (!name || !regNo || !department || !chamber) {
     return res.status(400).json({
@@ -490,6 +552,8 @@ apiRouter.post('/doctors', (req: Request, res: Response) => {
       error: { message: 'Physician Name, Registration No, Department, and OPD Chamber are required.' },
     });
   }
+
+  const initialPin = pin || (process.env.DOCTOR_DEFAULT_PIN || '4829').trim();
 
   const newDoctor = clinicalStore.registerDoctor({
     name: name.startsWith('Dr.') ? name : `Dr. ${name}`,
@@ -500,25 +564,27 @@ apiRouter.post('/doctors', (req: Request, res: Response) => {
     role: role || 'PHYSICIAN',
     council: council || 'National Medical Commission (NMC)',
     qualification: qualification || 'MBBS / MD',
-    phone: phone || '+91 98000 00000',
+    phone: phone || '+91 90000 00000',
     email: email || `${name.toLowerCase().replace(/[^a-z]/g, '')}@hospital.gov.in`,
-    pin: pin || '1234',
+    pin: initialPin,
     status: 'ACTIVE',
     avatarInitials: '',
   });
 
-  res.json({ success: true, data: newDoctor });
+  const { pin: _p, ...safeDoctor } = newDoctor as any;
+  res.json({ success: true, data: safeDoctor });
 });
 
-apiRouter.patch('/doctors/:doctorId', (req: Request, res: Response) => {
+apiRouter.patch('/doctors/:doctorId', authenticateToken, requireAdmin, (req: Request, res: Response) => {
   const updated = clinicalStore.updateDoctor(req.params.doctorId, req.body);
   if (!updated) {
     return res.status(404).json({ success: false, error: { message: 'Doctor not found.' } });
   }
-  res.json({ success: true, data: updated });
+  const { pin: _p, ...safeDoctor } = updated as any;
+  res.json({ success: true, data: safeDoctor });
 });
 
-apiRouter.delete('/doctors/:doctorId', (req: Request, res: Response) => {
+apiRouter.delete('/doctors/:doctorId', authenticateToken, requireAdmin, (req: Request, res: Response) => {
   const deleted = clinicalStore.deleteDoctor(req.params.doctorId);
   if (!deleted) {
     return res.status(404).json({ success: false, error: { message: 'Doctor not found.' } });
@@ -553,13 +619,13 @@ apiRouter.post('/hpr/verify', (req: Request, res: Response) => {
   }, 400);
 });
 
-apiRouter.get('/patients/search', async (req: Request, res: Response) => {
+apiRouter.get('/patients/search', authenticateToken, requireDoctor, async (req: Request, res: Response) => {
   const query = (req.query.query as string) || '';
   const patients = await patientService.searchPatients(query);
   res.json({ success: true, data: patients });
 });
 
-apiRouter.get('/patients', async (req: Request, res: Response) => {
+apiRouter.get('/patients', authenticateToken, requireDoctor, async (req: Request, res: Response) => {
   const query = (req.query.query as string) || '';
   const patients = await patientService.searchPatients(query);
   res.json({ success: true, data: patients });
@@ -633,7 +699,7 @@ apiRouter.post('/encounters', (req: Request, res: Response) => {
   res.json({ success: true, data: encounter });
 });
 
-apiRouter.get('/encounters', (req: Request, res: Response) => {
+apiRouter.get('/encounters', authenticateToken, requireDoctor, (req: Request, res: Response) => {
   const encounters = clinicalStore.getAllEncounters();
   res.json({ success: true, data: encounters });
 });
@@ -1154,7 +1220,7 @@ apiRouter.post('/encounters/:id/summary/reject', (req: Request, res: Response) =
 // ==========================================
 // 7. Doctor Queue & Detailed Workstation View
 // ==========================================
-apiRouter.get('/doctor/encounters', (req: Request, res: Response) => {
+apiRouter.get('/doctor/encounters', authenticateToken, requireDoctor, (req: Request, res: Response) => {
   const encounters = clinicalStore.getAllEncounters();
   const queue = encounters.map((enc) => {
     const pat = clinicalStore.getPatient(enc.patientId);
@@ -1301,7 +1367,7 @@ const handleNotifyCasualtyStaff = (req: Request, res: Response) => {
 apiRouter.post('/encounters/:id/emergency/notify-staff', handleNotifyCasualtyStaff);
 apiRouter.post('/encounters/:id/casualty/notify-staff', handleNotifyCasualtyStaff);
 
-apiRouter.get('/doctor/encounters/:id', (req: Request, res: Response) => {
+apiRouter.get('/doctor/encounters/:id', authenticateToken, requireDoctor, (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -1327,7 +1393,7 @@ apiRouter.get('/encounters/:id/clinical-brief', (req: Request, res: Response) =>
   res.json({ success: true, data: brief });
 });
 
-apiRouter.get('/encounters/:id/audit-trail', (req: Request, res: Response) => {
+apiRouter.get('/encounters/:id/audit-trail', authenticateToken, requireDoctor, (req: Request, res: Response) => {
   const auditEvents = getEncounterAuditTrail(req.params.id);
   res.json({ success: true, data: auditEvents });
 });
@@ -1523,9 +1589,9 @@ apiRouter.post('/his/sync/:encounterId', async (req: Request, res: Response) => 
 });
 
 // ==========================================
-// 9. Audit Logs (DPDP Compliance & Tracing)
+// 9. Audit Logs (DPDP Compliance & Tracing) - Admin Protected
 // ==========================================
-apiRouter.get('/audit/logs', (req: Request, res: Response) => {
+apiRouter.get('/audit/logs', authenticateToken, requireAdmin, (req: Request, res: Response) => {
   const logs = clinicalStore.getAuditLogs(100);
   res.json({ success: true, data: logs });
 });
@@ -1534,9 +1600,7 @@ apiRouter.get('/audit/logs', (req: Request, res: Response) => {
 // 10. Phase 6 Endpoints (Patient, Encounter, Auth, Print, Dashboard)
 // ==========================================
 
-
-
-apiRouter.get('/patients/:id', async (req: Request, res: Response) => {
+apiRouter.get('/patients/:id', authenticateToken, requireDoctor, async (req: Request, res: Response) => {
   const patient = await patientService.getPatientById(req.params.id);
   if (!patient) {
     return res.status(404).json({ success: false, error: { message: 'Patient not found' } });
@@ -1544,7 +1608,7 @@ apiRouter.get('/patients/:id', async (req: Request, res: Response) => {
   res.json({ success: true, data: patient });
 });
 
-apiRouter.get('/patients/:id/history', async (req: Request, res: Response) => {
+apiRouter.get('/patients/:id/history', authenticateToken, requireDoctor, async (req: Request, res: Response) => {
   const history = await patientHistoryService.getPatientHistoryOverview(req.params.id);
   if (!history) {
     return res.status(404).json({ success: false, error: { message: 'Patient history not found' } });
@@ -1589,42 +1653,12 @@ apiRouter.get('/encounters/:id/print', async (req: Request, res: Response) => {
   res.send(html);
 });
 
-// Authentication & RBAC
-apiRouter.post('/auth/login', async (req: Request, res: Response) => {
-  const { email, password } = req.body;
-  const result = await authService.authenticateUser(email, password);
-  if (!result) {
-    return res.status(401).json({ success: false, error: { message: 'Invalid credentials or PIN' } });
-  }
-  res.json({ success: true, data: result });
+apiRouter.get('/auth/me', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+  res.json({ success: true, data: { user: req.user } });
 });
 
-apiRouter.get('/auth/me', (req: Request, res: Response) => {
-  const authHeader = req.headers['authorization'];
-  let token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.split(' ')[1] : req.headers['x-access-token'] as string;
-  if (!token && req.headers.cookie) {
-    const match = req.headers.cookie.match(/(?:^|;\s*)(?:auth_token|session_token|token)=([^;]+)/);
-    if (match) {
-      token = decodeURIComponent(match[1]);
-    }
-  }
-  if (!token) {
-    return res.json({
-      success: true,
-      data: {
-        user: { id: 'DOC_DR_VERMA', email: 'dr.verma@hospital.aiia.gov.in', name: 'Dr. Alok Verma', role: 'DOCTOR' },
-      },
-    });
-  }
-  const payload = authService.verifyToken(token);
-  if (!payload) {
-    return res.status(401).json({ success: false, error: { message: 'Invalid or expired token' } });
-  }
-  res.json({ success: true, data: { user: payload } });
-});
-
-// Hospital Dashboard Overview
-apiRouter.get('/dashboard/overview', async (req: Request, res: Response) => {
+// Hospital Dashboard Overview - Admin Protected
+apiRouter.get('/dashboard/overview', authenticateToken, requireAdmin, async (req: Request, res: Response) => {
   const overview = await dashboardService.getOverview();
   res.json({ success: true, data: overview });
 });

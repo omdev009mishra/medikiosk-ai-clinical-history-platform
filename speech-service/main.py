@@ -13,12 +13,15 @@ import tempfile
 import logging
 from contextlib import asynccontextmanager
 from typing import Optional
+from pydantic import BaseModel
 from fastapi import FastAPI, UploadFile, File, Form, Query, HTTPException, status
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from config import get_config
 from services.whisper_service import WhisperService
+from services.pipecat_voice_service import PipecatVoiceService
+from services.tts_service import MultilingualTTSService
 
 logger = logging.getLogger("speech_service.main")
 logging.basicConfig(level=logging.INFO)
@@ -127,10 +130,6 @@ async def transcribe_audio(
 # ==========================================
 # Pipecat Multilingual Real-Time Voice Layer
 # ==========================================
-from pydantic import BaseModel
-from services.pipecat_voice_service import PipecatVoiceService
-from services.tts_service import MultilingualTTSService
-
 class TTSRequestModel(BaseModel):
     text: str
     language: Optional[str] = "hi"

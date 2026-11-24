@@ -46,10 +46,34 @@ function speakViaBrowserSynthesis(text: string, lang: string = 'hi'): Promise<vo
 
     const voices = synth.getVoices();
     if (voices && voices.length > 0) {
-      const matchingVoice = voices.find(
-        (v) => v.lang.toLowerCase().startsWith(normalizedLang.slice(0, 2))
-      );
-      if (matchingVoice) utterance.voice = matchingVoice;
+      let chosenVoice: SpeechSynthesisVoice | undefined;
+      const isEnglish = normalizedLang.startsWith('en');
+      const isHindi = normalizedLang.startsWith('hi');
+
+      if (isEnglish) {
+        // Prioritize natural/neural Indian English voice options
+        chosenVoice = voices.find(
+          (v) => (v.lang === 'en-IN' || v.lang.replace('_', '-') === 'en-IN') &&
+                 (v.name.includes('Natural') || v.name.includes('Neural') || v.name.includes('Google') || v.name.includes('India') || v.name.includes('Heera') || v.name.includes('Veena'))
+        ) || voices.find(
+          (v) => v.lang === 'en-IN' || v.lang.replace('_', '-') === 'en-IN'
+        ) || voices.find(
+          (v) => (v.name.includes('Natural') || v.name.includes('Neural')) && v.lang.startsWith('en')
+        );
+      } else if (isHindi) {
+        chosenVoice = voices.find(
+          (v) => (v.lang === 'hi-IN' || v.lang.replace('_', '-') === 'hi-IN') &&
+                 (v.name.includes('Google') || v.name.includes('Natural') || v.name.includes('Neural'))
+        ) || voices.find(
+          (v) => v.lang === 'hi-IN' || v.lang.replace('_', '-') === 'hi-IN' || v.lang.startsWith('hi')
+        );
+      }
+
+      if (!chosenVoice) {
+        chosenVoice = voices.find((v) => v.lang.toLowerCase().startsWith(normalizedLang.slice(0, 2)));
+      }
+
+      if (chosenVoice) utterance.voice = chosenVoice;
     }
 
     let isCompleted = false;

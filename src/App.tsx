@@ -84,11 +84,13 @@ export default function App() {
   };
 
   const handleDoctorLogout = () => {
+    api.logout().catch(() => {});
     setAuthenticatedDoctor(null);
     setCurrentView('PATIENT');
   };
 
   const handleAdminLogout = () => {
+    api.logout().catch(() => {});
     setAuthenticatedAdmin(null);
     setCurrentView('PATIENT');
   };

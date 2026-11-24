@@ -84,7 +84,7 @@ export const LanguageStep: React.FC<LanguageStepProps> = ({
 }) => {
   const handlePlayVoice = (e: React.MouseEvent, lang: LanguageCardData) => {
     e.stopPropagation();
-    SpeechService.speak(lang.sampleSpeech, lang.code === 'hi' ? 'hi' : 'en');
+    SpeechService.speak(lang.sampleSpeech, lang.code);
   };
 
   const currentLang = LANGUAGES.find((l) => l.code === selectedLanguage) || LANGUAGES[0];
@@ -126,12 +126,12 @@ export const LanguageStep: React.FC<LanguageStepProps> = ({
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault();
                   onSelect(lang.code);
-                  SpeechService.speak(lang.sampleSpeech, lang.code === 'hi' ? 'hi' : 'en');
+                  SpeechService.speak(lang.sampleSpeech, lang.code);
                 }
               }}
               onClick={() => {
                 onSelect(lang.code);
-                SpeechService.speak(lang.sampleSpeech, lang.code === 'hi' ? 'hi' : 'en');
+                SpeechService.speak(lang.sampleSpeech, lang.code);
               }}
               className={`relative p-5 rounded-2xl text-left transition-all duration-200 flex flex-col justify-between h-34 select-none cursor-pointer border ${
                 isSelected

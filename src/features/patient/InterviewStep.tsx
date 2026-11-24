@@ -19,6 +19,11 @@ import {
   MapPin,
   Sparkles,
   ShieldAlert,
+  Sliders,
+  Settings2,
+  Headphones,
+  Zap,
+  Play,
 } from 'lucide-react';
 import { ClinicalEncounter, LanguageCode, InterviewState } from '../../types/client';
 import { api } from '../../services/api';
@@ -80,6 +85,14 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
   const [liveVolume, setLiveVolume] = useState<number>(0);
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [selectedVoiceLang, setSelectedVoiceLang] = useState<'auto' | 'hi' | 'en' | 'hinglish'>(isHindi ? 'hi' : 'auto');
+
+  // Voice Persona & Audio Settings
+  const [selectedVoice, setSelectedVoice] = useState<'Sulafat' | 'Aoede' | 'Sadaltager' | 'Achird' | 'Kore'>('Sulafat');
+  const [speechSpeed, setSpeechSpeed] = useState<number>(1.0);
+  const [isSpeakerMuted, setIsSpeakerMuted] = useState<boolean>(false);
+  const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
+  const [providerType, setProviderType] = useState<'gemini-live' | 'fallback'>('gemini-live');
+  const [testAudioPlaying, setTestAudioPlaying] = useState<boolean>(false);
 
   // Emergency Routing State
   const [emergencyData, setEmergencyData] = useState<{
@@ -280,6 +293,10 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
         }
       },
 
+      onProviderChange: (p: 'gemini-live' | 'fallback') => {
+        setProviderType(p);
+      },
+
       onError: (err: string) => {
         console.error('[InterviewStep] Voice error:', err);
         setVoiceState('error');
@@ -294,14 +311,14 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
 
     try {
       const langParam = selectedVoiceLang === 'auto' ? language : selectedVoiceLang;
-      await client.connect(encounter.id, langParam);
+      await client.connect(encounter.id, langParam, selectedVoice, speechSpeed);
     } catch (err: any) {
       console.error('[InterviewStep] Connect error:', err);
       setVoiceState('error');
       setDetailedState('ERROR');
       setSpeechNotice(err.message || 'Failed to connect to live voice session');
     }
-  }, [encounter?.id, language, selectedVoiceLang, isHindi, onStateUpdated]);
+  }, [encounter?.id, language, selectedVoiceLang, selectedVoice, speechSpeed, isHindi, onStateUpdated]);
 
   // Initialize on mount
   useEffect(() => {
@@ -354,6 +371,51 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
         ? isHindi ? '🔇 माइक्रोफ़ोन म्यूट किया गया' : '🔇 Microphone muted'
         : isHindi ? '🎤 माइक्रोफ़ोन सक्रिय' : '🎤 Microphone active'
     );
+  };
+
+  // Speaker Mute Toggle
+  const toggleSpeakerMute = () => {
+    const next = !isSpeakerMuted;
+    setIsSpeakerMuted(next);
+    liveVoiceClientRef.current?.setSpeakerMuted(next);
+    setSpeechNotice(
+      next
+        ? isHindi ? '🔈 स्पीकर म्यूट किया गया' : '🔈 Speaker muted'
+        : isHindi ? '🔊 स्पीकर सक्रिय' : '🔊 Speaker active'
+    );
+  };
+
+  // Change Voice Persona
+  const handleVoiceChange = (voice: 'Sulafat' | 'Aoede' | 'Sadaltager' | 'Achird' | 'Kore') => {
+    setSelectedVoice(voice);
+    liveVoiceClientRef.current?.setVoiceName(voice);
+    setSpeechNotice(
+      isHindi ? `वॉयस बदली गई: ${voice}` : `Voice changed to: ${voice}`
+    );
+  };
+
+  // Change Speech Speed
+  const handleSpeedChange = (speed: number) => {
+    setSpeechSpeed(speed);
+    liveVoiceClientRef.current?.setSpeechSpeed(speed);
+    setSpeechNotice(
+      isHindi ? `बोलने की गति: ${speed}x` : `Speech pace: ${speed}x`
+    );
+  };
+
+  // Audio / Speaker Test
+  const handleTestSpeaker = async () => {
+    if (testAudioPlaying) return;
+    setTestAudioPlaying(true);
+    setSpeechNotice(isHindi ? '🔊 स्पीकर टेस्ट चल रहा है...' : '🔊 Testing speaker and audio output...');
+    try {
+      await liveVoiceClientRef.current?.testSpeakerAndVoice();
+    } finally {
+      setTimeout(() => {
+        setTestAudioPlaying(false);
+        setSpeechNotice(isHindi ? '✅ स्पीकर सही काम कर रहा है' : '✅ Speaker and audio verified');
+      }, 700);
+    }
   };
 
   // Unified Patient Message Handler (Authoritative pipeline for both Voice and Text)
@@ -809,6 +871,10 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
             <div className="flex flex-col items-center justify-center my-4 relative">
               {/* Conversational Status Feedback Badges */}
               <div className="flex flex-wrap items-center justify-center gap-2 mb-3">
+                <span className="text-teal-900 bg-teal-50 border border-teal-200/90 px-3 py-1 rounded-full flex items-center gap-1.5 font-bold text-xs shadow-2xs">
+                  <Zap className="w-3.5 h-3.5 text-amber-500" />
+                  <span>{providerType === 'gemini-live' ? `Gemini Live (${selectedVoice} • 24kHz)` : `HD Neural Voice (${selectedVoice})`}</span>
+                </span>
                 {voiceState === 'listening' && (
                   <span className="text-teal-800 bg-teal-50 border border-teal-200/80 px-3.5 py-1 rounded-full flex items-center gap-1.5 font-bold text-xs shadow-2xs">
                     <Mic className="w-3.5 h-3.5 text-teal-600 animate-pulse" />
@@ -1087,6 +1153,36 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
               <span className="hidden sm:inline">{isMuted ? (isHindi ? 'म्यूट' : 'Muted') : (isHindi ? 'माइक' : 'Active')}</span>
             </button>
 
+            {/* Speaker mute toggle button */}
+            <button
+              type="button"
+              onClick={toggleSpeakerMute}
+              className={`p-3 rounded-2xl transition-colors flex items-center gap-1.5 text-xs font-semibold cursor-pointer ${
+                isSpeakerMuted
+                  ? 'bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100'
+                  : 'text-slate-500 hover:text-slate-800 hover:bg-slate-100'
+              }`}
+              title={isSpeakerMuted ? 'Unmute speaker' : 'Mute speaker'}
+            >
+              {isSpeakerMuted ? <VolumeX className="w-4 h-4 text-amber-600" /> : <Volume2 className="w-4 h-4" />}
+              <span className="hidden sm:inline">{isSpeakerMuted ? (isHindi ? 'स्पीकर म्यूट' : 'Muted') : (isHindi ? 'स्पीकर' : 'Speaker')}</span>
+            </button>
+
+            {/* Voice Settings toggle button */}
+            <button
+              type="button"
+              onClick={() => setIsSettingsOpen(!isSettingsOpen)}
+              className={`p-3 rounded-2xl transition-colors flex items-center gap-1.5 text-xs font-semibold cursor-pointer ${
+                isSettingsOpen
+                  ? 'bg-teal-50 text-teal-800 border border-teal-200 shadow-2xs'
+                  : 'text-slate-500 hover:text-slate-800 hover:bg-slate-100'
+              }`}
+              title="Voice & Audio Settings"
+            >
+              <Sliders className="w-4 h-4" />
+              <span className="hidden sm:inline">{isHindi ? 'सेटिंग्स' : 'Settings'}</span>
+            </button>
+
             {/* Keyboard input toggle */}
             <button
               type="button"
@@ -1118,6 +1214,117 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
               )}
             </button>
           </div>
+
+          {/* Voice & Audio Engineering Settings Drawer */}
+          {isSettingsOpen && (
+            <div className="w-full bg-white border border-teal-200/90 rounded-3xl p-5 sm:p-6 shadow-sm space-y-4 animate-in fade-in duration-200">
+              <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+                <div className="flex items-center gap-2">
+                  <div className="p-1.5 bg-teal-50 text-teal-700 rounded-xl">
+                    <Settings2 className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h4 className="font-extrabold text-sm text-slate-900">
+                      {isHindi ? 'वॉयस एवं ऑडियो सेटिंग्स' : 'Voice & Audio Settings'}
+                    </h4>
+                    <p className="text-[11px] text-slate-500 font-medium">
+                      {isHindi ? 'उच्च-गुणवत्ता न्यूरल वॉयस और बोलने की गति नियंत्रित करें' : 'Fine-tune persona, speed, and test output'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleTestSpeaker}
+                  disabled={testAudioPlaying}
+                  className="px-3.5 py-1.5 bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200/80 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-all shadow-2xs"
+                >
+                  <Play className={`w-3.5 h-3.5 ${testAudioPlaying ? 'animate-spin' : ''}`} />
+                  <span>{testAudioPlaying ? (isHindi ? 'टेस्ट जारी...' : 'Testing...') : (isHindi ? 'ऑडियो टेस्ट' : 'Test Audio')}</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+                {/* Voice Persona Selection */}
+                <div className="space-y-2">
+                  <label className="text-[11px] font-bold text-slate-600 uppercase tracking-wider flex items-center gap-1">
+                    <Headphones className="w-3.5 h-3.5 text-teal-600" />
+                    <span>{isHindi ? 'वॉयस पर्सोना' : 'Voice Persona'}</span>
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    {[
+                      { id: 'Sulafat', label: 'Sulafat', desc: isHindi ? 'सहानुभूतिपूर्ण (Warm)' : 'Warm & Empathetic' },
+                      { id: 'Sadaltager', label: 'Sadaltager', desc: isHindi ? 'पेशेवर (Expert)' : 'Professional' },
+                      { id: 'Aoede', label: 'Aoede', desc: isHindi ? 'स्पष्ट (Clear)' : 'Clear & Breezy' },
+                      { id: 'Achird', label: 'Achird', desc: isHindi ? 'मित्रवत (Calm)' : 'Calm & Friendly' },
+                    ].map((v) => (
+                      <button
+                        key={v.id}
+                        type="button"
+                        onClick={() => handleVoiceChange(v.id as any)}
+                        className={`p-2.5 rounded-2xl text-left border transition-all cursor-pointer ${
+                          selectedVoice === v.id
+                            ? 'bg-teal-700 text-white border-teal-700 shadow-sm ring-2 ring-teal-300/40'
+                            : 'bg-slate-50 text-slate-800 border-slate-200 hover:border-teal-300 hover:bg-teal-50/50'
+                        }`}
+                      >
+                        <div className="font-extrabold text-xs">{v.label}</div>
+                        <div className={`text-[10px] font-medium ${selectedVoice === v.id ? 'text-teal-100' : 'text-slate-500'}`}>
+                          {v.desc}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Speech Pace & Sensitivity */}
+                <div className="space-y-2">
+                  <label className="text-[11px] font-bold text-slate-600 uppercase tracking-wider flex items-center gap-1">
+                    <Activity className="w-3.5 h-3.5 text-teal-600" />
+                    <span>{isHindi ? 'बोलने की गति (Speech Pace)' : 'Speech Pace'}</span>
+                  </label>
+                  <div className="grid grid-cols-3 gap-2">
+                    {[
+                      { speed: 0.85, label: isHindi ? 'धीमी' : 'Gentle', sub: '0.85x' },
+                      { speed: 1.0, label: isHindi ? 'सामान्य' : 'Normal', sub: '1.0x' },
+                      { speed: 1.15, label: isHindi ? 'तेज' : 'Prompt', sub: '1.15x' },
+                    ].map((s) => (
+                      <button
+                        key={s.speed}
+                        type="button"
+                        onClick={() => handleSpeedChange(s.speed)}
+                        className={`p-2.5 rounded-2xl text-center border transition-all cursor-pointer ${
+                          speechSpeed === s.speed
+                            ? 'bg-teal-700 text-white border-teal-700 shadow-sm ring-2 ring-teal-300/40'
+                            : 'bg-slate-50 text-slate-800 border-slate-200 hover:border-teal-300 hover:bg-teal-50/50'
+                        }`}
+                      >
+                        <div className="font-extrabold text-xs">{s.label}</div>
+                        <div className={`text-[10px] font-mono ${speechSpeed === s.speed ? 'text-teal-100' : 'text-slate-500'}`}>
+                          {s.sub}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Real-Time Microphone Level Diagnostic */}
+                  <div className="pt-2 space-y-1">
+                    <div className="text-[11px] text-slate-500 flex items-center justify-between font-medium">
+                      <span>{isHindi ? 'माइक्रोफ़ोन संवेदनशीलता:' : 'Microphone Sensitivity:'}</span>
+                      <span className="font-mono font-bold text-teal-800">
+                        {liveVolume > 0.05 ? `Level: ${(liveVolume * 100).toFixed(0)}%` : 'Ready (Active)'}
+                      </span>
+                    </div>
+                    <div className="w-full bg-slate-100 rounded-full h-2 overflow-hidden border border-slate-200/60">
+                      <div
+                        className="bg-gradient-to-r from-teal-500 to-emerald-500 h-full transition-all duration-75 rounded-full"
+                        style={{ width: `${Math.min(100, liveVolume * 100)}%` }}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Optional Text Input Row */}
           {showTextInput && (

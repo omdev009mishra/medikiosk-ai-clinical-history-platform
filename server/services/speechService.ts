@@ -84,7 +84,7 @@ export async function synthesizeSpeech(
 
   try {
     const controller = new AbortController();
-    const timeoutMs = 15000;
+    const timeoutMs = 3500;
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     const response = await fetch(`${serviceUrl}/pipecat/tts`, {

@@ -1,20 +1,45 @@
 import express from 'express';
 import http from 'http';
+import https from 'https';
+import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
 import { WebSocketServer } from 'ws';
 import { apiRouter } from './server/routes/api';
 import { liveVoiceSessionManager } from './server/services/liveVoiceSession';
+import { clinicalStore } from './server/db/store';
 import { logger } from './server/utils/logger';
 
 dotenv.config();
 
 async function startServer() {
   const app = express();
-  const server = http.createServer(app);
   const PORT = Number(process.env.PORT) || 3000;
   const DEPLOYMENT_MODE = process.env.DEPLOYMENT_MODE || 'LOCAL_HOSPITAL';
+  const IS_PROD = process.env.NODE_ENV === 'production';
+
+  // Check for local HTTPS / TLS certificates
+  let httpsOptions: { key: Buffer; cert: Buffer } | null = null;
+  const certKeyPath = process.env.SSL_KEY_PATH || path.join(process.cwd(), 'certs', 'dev-key.pem');
+  const certPath = process.env.SSL_CERT_PATH || path.join(process.cwd(), 'certs', 'dev-cert.pem');
+
+  if (fs.existsSync(certKeyPath) && fs.existsSync(certPath)) {
+    try {
+      httpsOptions = {
+        key: fs.readFileSync(certKeyPath),
+        cert: fs.readFileSync(certPath),
+      };
+      console.log(`[MediKiosk TLS] ✅ Loaded local HTTPS certificates from:`);
+      console.log(`   - Key:  ${certKeyPath}`);
+      console.log(`   - Cert: ${certPath}`);
+    } catch (e: any) {
+      console.warn(`[MediKiosk TLS] ⚠️ Warning reading TLS certificates: ${e.message}. Falling back to standard HTTP.`);
+    }
+  }
+
+  // Create HTTPS server if certs exist, otherwise standard HTTP
+  const server = httpsOptions ? https.createServer(httpsOptions, app) : http.createServer(app);
 
   // Trust Cloudflare and reverse-proxy X-Forwarded-* headers
   app.set('trust proxy', 1);
@@ -23,14 +48,14 @@ async function startServer() {
   const defaultAllowedOrigins = [
     'https://medikioskai.online',
     'https://www.medikioskai.online',
-    'http://medikioskai.online',
-    'http://www.medikioskai.online',
-    'http://13.203.204.160:3000',
-    'http://13.203.204.160',
     'http://localhost:3000',
+    'https://localhost:3000',
     'http://localhost:5173',
+    'https://localhost:5173',
     'http://127.0.0.1:3000',
+    'https://127.0.0.1:3000',
     'http://127.0.0.1:5173',
+    'https://127.0.0.1:5173',
   ];
   const envOrigins = (process.env.ALLOWED_ORIGINS || '')
     .split(',')
@@ -40,13 +65,24 @@ async function startServer() {
 
   const isOriginPermitted = (origin: string): boolean => {
     if (allowedOriginsSet.has(origin)) return true;
-    if (DEPLOYMENT_MODE === 'LOCAL_HOSPITAL' || process.env.NODE_ENV !== 'production') return true;
-    // Allow private / hospital LAN networks
+    if (DEPLOYMENT_MODE === 'LOCAL_HOSPITAL' || !IS_PROD) return true;
+    // Allow private hospital LAN networks in local mode
     if (/^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+)(:\d+)?$/.test(origin)) {
       return true;
     }
     return false;
   };
+
+  // Enforce HTTPS redirect in Cloud production mode
+  if (IS_PROD && DEPLOYMENT_MODE === 'CLOUD') {
+    app.use((req, res, next) => {
+      const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+      if (!isHttps) {
+        return res.redirect(301, `https://${req.headers.host}${req.url}`);
+      }
+      next();
+    });
+  }
 
   // Request ID and structured tracing middleware
   app.use((req, res, next) => {
@@ -56,27 +92,40 @@ async function startServer() {
     next();
   });
 
-  // JSON & URL-encoded body parser with large payload limit for document image scans
+  // JSON & URL-encoded body parser with limit for document scans
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
-  // Production security, CORS and CSP headers
+  // Security Headers, CORS and CSP
   app.use((req, res, next) => {
+    // Standard Security Headers
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('X-XSS-Protection', '1; mode=block');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=(), payment=()');
 
+    // Strict Content-Security-Policy (CSP) that supports WebSockets, audio blobs, and fonts
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; media-src 'self' data: blob:; connect-src 'self' ws: wss: https: http:; frame-ancestors 'none'; base-uri 'self'; form-action 'self';"
+    );
+
+    // HSTS: Only when over HTTPS to avoid local HTTP lockouts
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https' || !!httpsOptions;
+    if (isHttps) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
+    }
+
+    // CORS Handling
     const origin = req.headers.origin;
     if (origin && isOriginPermitted(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Vary', 'Origin');
     } else if (origin) {
-      // Never reflect an untrusted Origin: doing so defeats the allow-list.
-      return res.status(403).json({ success: false, error: { message: 'Origin is not allowed.' } });
-    } else {
-      res.setHeader('Access-Control-Allow-Origin', '*');
+      // Reject disallowed origin
+      return res.status(403).json({ success: false, error: { message: 'CORS: Origin is not permitted.' } });
     }
 
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
@@ -107,11 +156,39 @@ async function startServer() {
 
   server.on('upgrade', (request, socket, head) => {
     try {
+      // 1. Cross-Site WebSocket Hijacking (CSWSH) Origin Validation
+      const origin = request.headers.origin;
+      if (origin && !isOriginPermitted(origin)) {
+        console.warn(`[WebSocket Security] Blocked connection from unauthorized origin: ${origin}`);
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
       const host = request.headers.host || 'localhost';
-      const isHttps = request.headers['x-forwarded-proto'] === 'https' || (request.socket as any).encrypted;
+      const isHttps = request.headers['x-forwarded-proto'] === 'https' || (request.socket as any).encrypted || !!httpsOptions;
       const protocol = isHttps ? 'https' : 'http';
       const url = new URL(request.url || '', `${protocol}://${host}`);
+
       if (url.pathname === '/api/live-voice') {
+        // 2. Validate encounterId parameter exists
+        const encounterId = url.searchParams.get('encounterId');
+        if (!encounterId) {
+          console.warn('[WebSocket Security] Rejected connection missing encounterId parameter');
+          socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+
+        // 3. Verify encounter exists in store
+        const encounter = clinicalStore.getEncounter(encounterId);
+        if (!encounter) {
+          console.warn(`[WebSocket Security] Rejected connection for invalid encounterId: ${encounterId}`);
+          socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+
         wss.handleUpgrade(request, socket, head, (ws) => {
           wss.emit('connection', ws, request);
         });
@@ -127,7 +204,7 @@ async function startServer() {
   });
 
   // Vite middleware in development or static serve in production
-  if (process.env.NODE_ENV !== 'production') {
+  if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: { server } },
@@ -142,14 +219,33 @@ async function startServer() {
     });
   }
 
+  const isTlsActive = !!httpsOptions;
+  const displayProtocol = isTlsActive ? 'https' : 'http';
+  const displayWsProtocol = isTlsActive ? 'wss' : 'ws';
+
   server.listen(PORT, '0.0.0.0', () => {
     logger.info(`MediKiosk Server online`, {
       port: PORT,
       mode: DEPLOYMENT_MODE,
       nodeEnv: process.env.NODE_ENV || 'development',
+      tls: isTlsActive,
     });
-    console.log(`[MediKiosk Server] Mode: ${DEPLOYMENT_MODE} | Running on http://0.0.0.0:${PORT}`);
-    console.log(`[MediKiosk Live Voice] WebSocket endpoint mounted at ws://0.0.0.0:${PORT}/api/live-voice`);
+    console.log(`================================================================`);
+    console.log(`🔒 [MediKiosk Server] Mode: ${DEPLOYMENT_MODE} | Listening on 0.0.0.0:${PORT}`);
+    console.log(`🌐 [Browser Access]  👉 ${displayProtocol}://localhost:${PORT}`);
+    console.log(`🎙️  [Live Voice WS]   👉 ${displayWsProtocol}://localhost:${PORT}/api/live-voice`);
+    console.log(`----------------------------------------------------------------`);
+    if (isTlsActive) {
+      console.log(`✅ [TLS Active] Running with local HTTPS certificate.`);
+    } else {
+      console.log(`💡 [Secure Context Note]:`);
+      console.log(`   - In Chrome, ALWAYS navigate to: http://localhost:${PORT}`);
+      console.log(`   - 'localhost' is automatically treated as a W3C Secure Context.`);
+      console.log(`   - Do NOT use 'http://0.0.0.0:${PORT}' in Chrome; 0.0.0.0 is an all-interfaces`);
+      console.log(`     bind address that triggers Chrome's 'Not Secure' badge.`);
+      console.log(`   - To enable trusted local HTTPS, run: npm run certs`);
+    }
+    console.log(`================================================================`);
   });
 
   // Graceful shutdown handling
