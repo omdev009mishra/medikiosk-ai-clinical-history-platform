@@ -297,7 +297,7 @@ export class LiveVoiceClient {
   private isMuted: boolean = false;
   private encounterId: string = '';
   private language: string = 'en';
-  private voiceName: string = 'Sulafat';
+  private voiceName: string = 'en-IN-NeerjaNeural';
   private speechSpeed: number = 1.0;
   private provider: 'gemini-live' | 'fallback' = 'gemini-live';
   private userInteractionBound: boolean = false;
@@ -365,7 +365,7 @@ export class LiveVoiceClient {
   public async connect(
     encounterId: string,
     language: string = 'en',
-    voiceName: string = 'Sulafat',
+    voiceName: string = 'en-IN-NeerjaNeural',
     speed: number = 1.0
   ): Promise<void> {
     this.encounterId = encounterId;
@@ -392,8 +392,13 @@ export class LiveVoiceClient {
   }
 
   private getWebSocketBaseUrl(): string {
+    const isPageHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
+
     const configuredWs = (import.meta.env.VITE_WS_BASE_URL || '').trim().replace(/\/+$/, '');
     if (configuredWs) {
+      if (isPageHttps && configuredWs.startsWith('ws://') && !configuredWs.includes('localhost') && !configuredWs.includes('127.0.0.1')) {
+        return configuredWs.replace(/^ws:\/\//, 'wss://');
+      }
       return configuredWs;
     }
     const configuredApi = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
@@ -401,10 +406,13 @@ export class LiveVoiceClient {
       if (configuredApi.startsWith('https://')) {
         return configuredApi.replace(/^https:\/\//, 'wss://');
       } else if (configuredApi.startsWith('http://')) {
+        if (isPageHttps && !configuredApi.includes('localhost') && !configuredApi.includes('127.0.0.1')) {
+          return configuredApi.replace(/^http:\/\//, 'wss://');
+        }
         return configuredApi.replace(/^http:\/\//, 'ws://');
       }
     }
-    const protocol = typeof window !== 'undefined' && window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const protocol = isPageHttps ? 'wss:' : 'ws:';
     const host = typeof window !== 'undefined' ? window.location.host : 'localhost:3000';
     return `${protocol}//${host}`;
   }
@@ -757,33 +765,54 @@ export class LiveVoiceClient {
   }
 
   /**
-   * Diagnostic test audio chime to verify speaker audio path
+   * Diagnostic speech verification: plays a natural, high-fidelity neural voice sample
    */
   public async testSpeakerAndVoice(): Promise<void> {
     try {
+      const isHindi = this.language.startsWith('hi');
+      const testPhrase = isHindi
+        ? 'नमस्ते! मैं आपकी सहायता के लिए तैयार हूँ। आपकी आवाज़ साफ़ सुनाई दे रही है।'
+        : 'Hello! I am ready to assist you. Your speakers and audio are working clearly.';
+
+      const res = await fetch('/api/speech/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: testPhrase,
+          language: this.language,
+          voice: this.voiceName,
+          gender: this.voiceName.toLowerCase().includes('prabhat') || this.voiceName.toLowerCase().includes('madhur') ? 'male' : 'female',
+        }),
+      });
+
+      if (res.ok) {
+        const json = await res.json();
+        if (json.success && json.data?.audioBase64) {
+          await this.player.playChunk(json.data.audioBase64, json.data.mimeType || 'audio/mp3');
+          return;
+        }
+      }
+    } catch (e) {
+      console.warn('[AudioTest] Error synthesizing neural test speech:', e);
+    }
+
+    // Graceful offline fallback: gentle chime
+    try {
       const AudioCtxClass = window.AudioContext || (window as any).webkitAudioContext;
       const testCtx = new AudioCtxClass();
-      if (testCtx.state === 'suspended') {
-        await testCtx.resume();
-      }
-
+      if (testCtx.state === 'suspended') await testCtx.resume();
       const osc = testCtx.createOscillator();
       const gain = testCtx.createGain();
       osc.type = 'sine';
-      osc.frequency.setValueAtTime(440, testCtx.currentTime); // A4
-      osc.frequency.exponentialRampToValueAtTime(880, testCtx.currentTime + 0.3); // A5
-
-      gain.gain.setValueAtTime(0.15, testCtx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, testCtx.currentTime + 0.45);
-
+      osc.frequency.setValueAtTime(523.25, testCtx.currentTime); // C5
+      osc.frequency.exponentialRampToValueAtTime(659.25, testCtx.currentTime + 0.25); // E5
+      gain.gain.setValueAtTime(0.12, testCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, testCtx.currentTime + 0.4);
       osc.connect(gain);
       gain.connect(testCtx.destination);
-
       osc.start();
-      osc.stop(testCtx.currentTime + 0.5);
-    } catch (e) {
-      console.warn('[AudioTest] Error generating audio test chime:', e);
-    }
+      osc.stop(testCtx.currentTime + 0.45);
+    } catch (_) {}
   }
 
   public disconnect(): void {

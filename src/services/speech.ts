@@ -62,12 +62,12 @@ export class SpeechService {
     return rec;
   }
 
-  static speak(text: string, lang: string = 'hi', onEnd?: () => void) {
+  static speak(text: string, lang: string = 'en', onEnd?: () => void, voice?: string) {
     // Cancel any prior speech synthesis or audio playback
     this.stopSpeaking();
 
     // Leverage MediKiosk neural voice synthesis with Indian English and Hindi prioritization
-    speakText(text, lang)
+    speakText(text, lang, voice)
       .then(() => {
         if (onEnd) onEnd();
       })

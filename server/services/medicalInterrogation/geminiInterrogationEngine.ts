@@ -1,4 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
+import { processDeterministicTurn } from '../ai4bharat/deterministicClinicalEngine';
 import {
   GeminiResponse,
   InterrogationTurnParams,
@@ -484,11 +485,18 @@ Return ONLY a valid JSON object matching this schema:
     const localResult = await generateWithLocalFallback(prompt, MEDICAL_SYSTEM_INSTRUCTION);
     return normalizeGeminiResponse(localResult, language, questionNumber);
   } catch (localErr: any) {
-    console.error('[Medical Interrogation Engine] Both Gemini and local AI failed:', localErr);
+    console.warn('[Medical Interrogation Engine] Both Gemini and local AI unavailable; falling back to deterministic clinical engine:', localErr?.message || localErr);
     if (isInitial) {
       return getFallbackInitialQuestion(language);
     }
-    throw localErr;
+    return processDeterministicTurn({
+      history,
+      latestAnswer,
+      questionNumber,
+      structuredHistory,
+      language,
+      isInitial,
+    });
   }
 }
 

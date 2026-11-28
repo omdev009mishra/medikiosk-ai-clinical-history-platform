@@ -390,6 +390,30 @@ export const adaptiveInterviewService = {
           new Set([...(state.knownInformation.pastMedicalHistory || []), ...pmh])
         );
       }
+      if (sh.chiefComplaintOriginal && !state.knownInformation.chiefComplaintOriginal) {
+        state.knownInformation.chiefComplaintOriginal = String(sh.chiefComplaintOriginal);
+      }
+      if (sh.onset && !state.knownInformation.onset) {
+        state.knownInformation.onset = String(sh.onset);
+      }
+      if (sh.progression) {
+        state.knownInformation.progression = String(sh.progression);
+      }
+      if (typeof sh.awaitingConfirmation === 'boolean') {
+        state.knownInformation.awaitingConfirmation = sh.awaitingConfirmation;
+      }
+      if (sh.confirmationSummary) {
+        state.knownInformation.confirmationSummary = String(sh.confirmationSummary);
+      }
+      if (typeof sh.confirmedByPatient === 'boolean') {
+        state.knownInformation.confirmedByPatient = sh.confirmedByPatient;
+      }
+      if (sh._lastAskedField !== undefined) {
+        state.knownInformation._lastAskedField = sh._lastAskedField;
+      }
+      if (typeof sh._associatedSymptomsChecked === 'boolean') {
+        state.knownInformation._associatedSymptomsChecked = sh._associatedSymptomsChecked;
+      }
 
       // Synchronize SOCRATES structure for physician reports
       state.knownInformation.socrates = {
@@ -414,7 +438,17 @@ export const adaptiveInterviewService = {
             confidence: 0.95,
           };
         }
-        clinicalStore.updateEncounter(encounterId, { history: encounter.history });
+        if (state.knownInformation.chiefComplaintOriginal) {
+          (encounter as any).chiefComplaintOriginal = state.knownInformation.chiefComplaintOriginal;
+        }
+        (encounter as any).structuredHistory = { ...state.knownInformation };
+        clinicalStore.updateEncounter(encounterId, {
+          history: encounter.history,
+          ...({
+            chiefComplaintOriginal: (encounter as any).chiefComplaintOriginal,
+            structuredHistory: (encounter as any).structuredHistory,
+          } as any),
+        });
       }
     }
 

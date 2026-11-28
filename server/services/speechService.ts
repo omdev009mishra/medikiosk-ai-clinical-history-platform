@@ -1,6 +1,12 @@
+import { spawn } from 'child_process';
+import path from 'path';
+import fs from 'fs';
+import { indicConformerAdapter, indicTtsAdapter } from './ai4bharat';
+
 /**
- * Express Speech Recognition Service Client
- * Communicates over localhost with the Python Faster-Whisper microservice (port 8001).
+ * Express Speech Recognition & Neural Synthesis Service
+ * Communicates over localhost with Faster-Whisper microservice (port 8001)
+ * and includes native embedded Neural TTS with LRU caching.
  */
 
 export interface TranscriptionResult {
@@ -17,6 +23,7 @@ export interface TranscriptionResult {
   errorCode?: 'SPEECH_SERVICE_UNAVAILABLE' | 'INVALID_AUDIO' | 'TRANSCRIPTION_TIMEOUT' | 'PROCESSING_ERROR';
   gpuAccelerated?: boolean;
   orchestratedBy?: string;
+  provider?: string;
 }
 
 export interface SpeechServiceHealthStatus {
@@ -40,10 +47,116 @@ export interface SynthesisResult {
   voice?: string;
   language?: string;
   error?: string;
+  useBrowserFallback?: boolean;
+  provider?: string;
+  isSimulated?: boolean;
 }
 
 export function getSpeechServiceUrl(): string {
   return (process.env.SPEECH_SERVICE_URL || 'http://127.0.0.1:8001').replace(/\/+$/, '');
+}
+
+// In-memory LRU cache for synthesized neural audio (fast playback for common phrases)
+const ttsMemoryCache = new Map<string, SynthesisResult>();
+const MAX_CACHE_SIZE = 150;
+
+/**
+ * Embedded Neural Voice Engine (Edge Neural TTS)
+ * Generates natural Indian English (en-IN-NeerjaNeural / en-IN-PrabhatNeural)
+ * and Hindi (hi-IN-SwaraNeural / hi-IN-MadhurNeural) without robotic artifacts.
+ */
+async function synthesizeWithLocalNeuralEngine(
+  text: string,
+  language: string = 'en',
+  gender: string = 'female',
+  voice?: string
+): Promise<SynthesisResult> {
+  const cleanText = text.trim();
+  const cacheKey = `${language}:${gender}:${voice || 'default'}:${cleanText}`;
+  if (ttsMemoryCache.has(cacheKey)) {
+    return ttsMemoryCache.get(cacheKey)!;
+  }
+
+  // Auto-discover python environment
+  const venvPython = path.join(process.cwd(), 'speech-service', '.venv', 'bin', 'python');
+  const tmpPython = '/tmp/tts-env/bin/python';
+  let pythonBin = 'python3';
+  if (fs.existsSync(venvPython)) {
+    pythonBin = venvPython;
+  } else if (fs.existsSync(tmpPython)) {
+    pythonBin = tmpPython;
+  }
+
+  const scriptPath = path.join(process.cwd(), 'scripts', 'synthesize.py');
+
+  return new Promise<SynthesisResult>((resolve) => {
+    const args = [
+      scriptPath,
+      '--text', cleanText,
+      '--language', language,
+      '--gender', gender,
+      '--base64',
+      '--json',
+    ];
+    if (voice) {
+      args.push('--voice', voice);
+    }
+
+    const proc = spawn(pythonBin, args);
+    let stdoutData = '';
+    let stderrData = '';
+
+    const timeout = setTimeout(() => {
+      try { proc.kill(); } catch (_) {}
+      resolve({
+        success: false,
+        error: 'Neural TTS generation timed out after 10000ms',
+      });
+    }, 10000);
+
+    proc.stdout.on('data', (d) => { stdoutData += d.toString(); });
+    proc.stderr.on('data', (d) => { stderrData += d.toString(); });
+
+    proc.on('close', (code) => {
+      clearTimeout(timeout);
+      if (code === 0 && stdoutData) {
+        try {
+          const parsed = JSON.parse(stdoutData.trim());
+          if (parsed.success) {
+            const result: SynthesisResult = {
+              success: true,
+              audioBase64: parsed.audioBase64,
+              mimeType: parsed.mimeType || 'audio/mp3',
+              voice: parsed.voice,
+              language: parsed.language,
+            };
+
+            // Manage LRU cache size
+            if (ttsMemoryCache.size >= MAX_CACHE_SIZE) {
+              const oldestKey = ttsMemoryCache.keys().next().value;
+              if (oldestKey) ttsMemoryCache.delete(oldestKey);
+            }
+            ttsMemoryCache.set(cacheKey, result);
+
+            return resolve(result);
+          }
+        } catch (_) {}
+      }
+
+      resolve({
+        success: false,
+        error: stderrData || `Neural TTS process exited with code ${code}`,
+      });
+    });
+
+    proc.on('error', (err) => {
+      clearTimeout(timeout);
+      resolve({
+        success: false,
+        error: err.message,
+      });
+    });
+  });
 }
 
 /**
@@ -53,7 +166,7 @@ export async function checkPipecatStatus(): Promise<any> {
   const serviceUrl = getSpeechServiceUrl();
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 3000);
+    const timeout = setTimeout(() => controller.abort(), 2000);
     const response = await fetch(`${serviceUrl}/pipecat/status`, {
       method: 'GET',
       signal: controller.signal,
@@ -70,28 +183,40 @@ export async function checkPipecatStatus(): Promise<any> {
 }
 
 /**
- * Synthesizes speech using the Python Pipecat/Edge-TTS microservice.
+ * Synthesizes high-fidelity speech.
+ * Primary: High-fidelity Neural TTS engine (en-IN-NeerjaNeural / en-IN-PrabhatNeural / hi-IN-SwaraNeural).
+ * Fallback: External speech-service microservice if configured.
  */
 export async function synthesizeSpeech(
   text: string,
-  language: string = 'hi',
-  gender: string = 'female'
+  language: string = 'en',
+  gender: string = 'female',
+  voice?: string
 ): Promise<SynthesisResult> {
-  const serviceUrl = getSpeechServiceUrl();
   if (!text || !text.trim()) {
     return { success: false, error: 'Empty text provided for synthesis' };
   }
 
+  // 1. Direct local Neural synthesis
+  try {
+    const localResult = await synthesizeWithLocalNeuralEngine(text, language, gender, voice);
+    if (localResult.success && localResult.audioBase64) {
+      return localResult;
+    }
+  } catch (err) {
+    console.warn('[speechService] Direct neural synthesis warning, trying microservice fallback:', err);
+  }
+
+  // 2. Microservice fallback (if Python port 8001 is active)
+  const serviceUrl = getSpeechServiceUrl();
   try {
     const controller = new AbortController();
-    const timeoutMs = 3500;
+    const timeoutMs = 2500;
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     const response = await fetch(`${serviceUrl}/pipecat/tts`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         text: text.trim(),
         language,
@@ -101,27 +226,65 @@ export async function synthesizeSpeech(
     });
     clearTimeout(timer);
 
-    if (!response.ok) {
-      const errData: any = await response.json().catch(() => ({}));
+    if (response.ok) {
+      const data: any = await response.json();
+      if (data.audioBase64) {
+        return {
+          success: data.success ?? true,
+          audioBase64: data.audioBase64,
+          mimeType: data.mimeType || 'audio/mp3',
+          durationSec: data.durationSec,
+          voice: data.voice,
+          language: data.language,
+          provider: data.provider || 'speech_service_pipecat',
+        };
+      }
+    }
+  } catch (_) {
+    // Ignore microservice unreachable errors
+  }
+
+  // 3. AI4Bharat Indic-TTS adapter / Browser Speech Synthesis fallback
+  try {
+    const indicResult = await indicTtsAdapter.synthesize(text.trim(), {
+      language,
+      gender: gender === 'male' ? 'male' : 'female',
+      speaker: voice,
+    });
+
+    if (indicResult.success && indicResult.audioBase64 && !indicResult.useBrowserFallback) {
       return {
-        success: false,
-        error: errData?.error || `TTS synthesis error: HTTP ${response.status}`,
+        success: true,
+        audioBase64: indicResult.audioBase64,
+        mimeType: indicResult.mimeType || 'audio/wav',
+        voice: indicResult.voice || voice,
+        language: indicResult.language || language,
+        provider: indicResult.provider,
+        useBrowserFallback: false,
       };
     }
 
-    const data: any = await response.json();
-    return {
-      success: data.success ?? true,
-      audioBase64: data.audioBase64,
-      mimeType: data.mimeType || 'audio/mp3',
-      durationSec: data.durationSec,
-      voice: data.voice,
-      language: data.language,
-    };
-  } catch (err: any) {
+    if (indicResult.useBrowserFallback) {
+      return {
+        success: true,
+        useBrowserFallback: true,
+        provider: 'browser_speech_synthesis',
+        language,
+        voice,
+      };
+    }
+
     return {
       success: false,
-      error: err.message || 'TTS service unreachable',
+      error: indicResult.error || 'All neural voice synthesis engines failed.',
+    };
+  } catch (_) {
+    return {
+      success: true,
+      useBrowserFallback: true,
+      provider: 'browser_speech_synthesis',
+      language,
+      voice,
     };
   }
 }
@@ -189,6 +352,38 @@ export async function transcribeAudio(
       error: 'Empty audio buffer received.',
       errorCode: 'INVALID_AUDIO',
     };
+  }
+
+  if (process.env.INDICCONFORMER_ENDPOINT?.trim()) {
+    const indicResult = await indicConformerAdapter.transcribe(fileBuffer, {
+      language,
+      filename: fileName,
+      mimeType,
+    });
+    if (indicResult.success) {
+      const transcriptText = indicResult.transcript || indicResult.text;
+      return {
+        success: true,
+        text: transcriptText,
+        transcript: transcriptText,
+        rawTranscript: transcriptText,
+        normalizedTranscript: transcriptText,
+        language: indicResult.detectedLanguage || indicResult.language || language,
+        processingTimeMs: indicResult.processingTimeMs,
+        provider: indicResult.provider,
+        orchestratedBy: indicResult.provider,
+      };
+    }
+    if (indicResult.errorCode === 'INVALID_AUDIO') {
+      return {
+        success: false,
+        text: '',
+        error: indicResult.error || 'Invalid audio payload.',
+        errorCode: 'INVALID_AUDIO',
+        provider: indicResult.provider,
+      };
+    }
+    console.warn('[speechService] IndicConformer transcription failed, falling back to speech-service:', indicResult.error);
   }
 
   try {

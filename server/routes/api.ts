@@ -1,4 +1,6 @@
 import { Router, Request, Response } from 'express';
+import fs from 'fs';
+import path from 'path';
 import { clinicalStore } from '../db/store';
 import { getNextQuestion, processAnswer, processClinicalTurn } from '../services/clinicalEngine';
 import { evaluateRedFlags } from '../rules/redFlags';
@@ -25,6 +27,19 @@ import { StandardizedQuestion } from '../types/interview';
 import { getNextMedicalQuestion, generateMedicalSummary } from '../services/medicalInterrogation';
 import { hybridSyncService } from '../services/syncService';
 import { dbClient } from '../db/dbClient';
+import { sqlitePrototypeStore } from '../db/sqlitePrototypeStore';
+import {
+  OperatingMode,
+  processDeterministicTurn,
+  evaluateConsentUtterance,
+  applyStructuredCorrection,
+  generateConfirmationSummary,
+  DEMO_SCENARIOS,
+  getBharatSystemStatus,
+  indicConformerAdapter,
+  indicTtsAdapter,
+  indicTrans2Adapter,
+} from '../services/ai4bharat';
 import { authenticateToken, optionalAuth, AuthenticatedRequest } from '../middleware/authMiddleware';
 import { requireDoctor, requireAdmin, requireStaff } from '../middleware/roleMiddleware';
 
@@ -276,7 +291,7 @@ apiRouter.get('/speech/pipecat/status', async (_req: Request, res: Response) => 
 
 apiRouter.post('/speech/tts', async (req: Request, res: Response) => {
   try {
-    const { text, language = 'hi', gender = 'female' } = req.body;
+    const { text, language = 'en', gender = 'female', voice } = req.body;
     if (!text || typeof text !== 'string' || !text.trim()) {
       return res.status(400).json({
         success: false,
@@ -284,7 +299,13 @@ apiRouter.post('/speech/tts', async (req: Request, res: Response) => {
       });
     }
 
-    const result = await synthesizeSpeech(text.trim(), language, gender);
+    const result = await synthesizeSpeech(text.trim(), language, gender, voice);
+    if (result.useBrowserFallback) {
+      return res.json({
+        success: true,
+        data: result,
+      });
+    }
     if (!result.success) {
       return res.status(500).json({
         success: false,
@@ -302,6 +323,19 @@ apiRouter.post('/speech/tts', async (req: Request, res: Response) => {
       success: false,
       error: { message: 'TTS processing failed.' },
     });
+  }
+});
+
+apiRouter.get('/speech/audio-samples', async (req: Request, res: Response) => {
+  try {
+    const manifestPath = path.join(process.cwd(), 'public', 'audio-samples', 'manifest.json');
+    if (fs.existsSync(manifestPath)) {
+      const data = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      return res.json({ success: true, samples: data });
+    }
+    res.json({ success: true, samples: [] });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
   }
 });
 
@@ -815,7 +849,7 @@ apiRouter.post('/encounters/:id/review-items/:reviewId/resolve', (req: Request, 
   res.json({ success: true, data: encounter.validation });
 });
 
-apiRouter.post('/encounters/:id/consent', (req: Request, res: Response) => {
+apiRouter.post('/encounters/:id/consent', async (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -833,8 +867,88 @@ apiRouter.post('/encounters/:id/consent', (req: Request, res: Response) => {
 
   clinicalStore.updateEncounter(encounter.id, { consent: encounter.consent });
   clinicalStore.logAudit(encounter.patientId, 'PATIENT', status === 'REVOKED' ? 'CONSENT_REVOKED' : 'CONSENT_GRANTED', 'ConsentRecord', encounter.id);
+  await sqlitePrototypeStore.upsertEncounter(encounter);
 
   res.json({ success: true, data: encounter.consent });
+});
+
+apiRouter.post('/encounters/:id/consent/voice', async (req: Request, res: Response) => {
+  const encounter = clinicalStore.getEncounter(req.params.id);
+  if (!encounter) {
+    return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
+  }
+
+  const { transcript = '', language, method } = req.body || {};
+  const effectiveLanguage = String(language || encounter.language || 'hi');
+  const evaluation = evaluateConsentUtterance(typeof transcript === 'string' ? transcript : '', effectiveLanguage);
+
+  if (evaluation.status === 'UNCLEAR') {
+    clinicalStore.logAudit(encounter.patientId, 'PATIENT', 'CONSENT_VOICE_UNCLEAR', 'ConsentRecord', encounter.id, {
+      transcript,
+      reason: evaluation.reason,
+    });
+    const message = effectiveLanguage.startsWith('hi')
+      ? 'आपकी सहमति स्पष्ट नहीं हो पाई। कृपया स्पष्ट रूप से "हाँ, मैं सहमत हूँ" या "नहीं" कहें।'
+      : 'Your consent was unclear. Please explicitly say "Yes, I agree" or "No" to proceed.';
+
+    return res.json({
+      success: true,
+      data: {
+        consentStatus: 'UNCLEAR',
+        granted: false,
+        confidence: evaluation.confidence,
+        reason: evaluation.reason,
+        message,
+        transcript: typeof transcript === 'string' ? transcript : '',
+        language: effectiveLanguage,
+      },
+    });
+  }
+
+  const now = new Date().toISOString();
+  encounter.consent = {
+    ...encounter.consent,
+    status: evaluation.status,
+    method: method || 'AUDIO_GUIDED',
+    language: effectiveLanguage as any,
+    grantedAt: evaluation.status === 'GRANTED' ? now : encounter.consent.grantedAt,
+    revokedAt: evaluation.status === 'REVOKED' ? now : null,
+  };
+
+  clinicalStore.updateEncounter(encounter.id, { consent: encounter.consent });
+  clinicalStore.logAudit(
+    encounter.patientId,
+    'PATIENT',
+    evaluation.status === 'REVOKED' ? 'CONSENT_REVOKED' : 'CONSENT_GRANTED',
+    'ConsentRecord',
+    encounter.id,
+    { method: encounter.consent.method, transcript, confidence: evaluation.confidence }
+  );
+  await sqlitePrototypeStore.upsertEncounter(encounter);
+
+  const granted = evaluation.status === 'GRANTED';
+  const message = granted
+    ? effectiveLanguage.startsWith('hi')
+      ? 'सहमति दर्ज हो गई है। अब हम आपकी स्वास्थ्य जानकारी शुरू करेंगे।'
+      : 'Consent recorded. We can now begin your health intake.'
+    : effectiveLanguage.startsWith('hi')
+      ? 'आपकी सहमति अस्वीकार कर दी गई है। आपकी जानकारी आगे साझा नहीं की जाएगी।'
+      : 'Consent declined. Your clinical data will not be recorded or shared.';
+
+  return res.json({
+    success: true,
+    data: {
+      consentStatus: evaluation.status,
+      granted,
+      confidence: evaluation.confidence,
+      reason: evaluation.reason,
+      message,
+      consent: encounter.consent,
+      encounter,
+      transcript,
+      language: effectiveLanguage,
+    },
+  });
 });
 
 // ==========================================
@@ -1103,6 +1217,7 @@ apiRouter.post('/encounters/:id/summary/generate', async (req: Request, res: Res
       summary: encounter.summary,
       status: encounter.status,
     });
+    await sqlitePrototypeStore.upsertEncounter(encounter);
 
     clinicalStore.logAudit(encounter.patientId, 'SYSTEM', 'AI_SUMMARY_GENERATED', 'AIClinicalSummary', summary.id);
 
@@ -1673,7 +1788,7 @@ apiRouter.post('/encounters/:id/interview/start', async (req: Request, res: Resp
 });
 
 apiRouter.post('/encounters/:id/interview/respond', async (req: Request, res: Response) => {
-  const { answer, language = 'en', askedQuestionIds = [] } = req.body;
+  const { answer, language = 'en', askedQuestionIds = [], operatingMode } = req.body;
   if (!answer || typeof answer !== 'string') {
     return res.status(400).json({ success: false, error: { message: 'Patient answer is required.' } });
   }
@@ -1684,6 +1799,18 @@ apiRouter.post('/encounters/:id/interview/respond', async (req: Request, res: Re
     language,
     Array.isArray(askedQuestionIds) ? askedQuestionIds : []
   );
+
+  const enc = clinicalStore.getEncounter(req.params.id);
+  if (enc) {
+    if (operatingMode) {
+      (enc as any).operatingMode = operatingMode;
+    }
+    if (!(enc as any).chiefComplaintOriginal && (enc as any).structuredHistory?.chiefComplaintOriginal) {
+      (enc as any).chiefComplaintOriginal = (enc as any).structuredHistory.chiefComplaintOriginal;
+    }
+    await sqlitePrototypeStore.upsertEncounter(enc);
+  }
+
   res.json({ success: true, data: result });
 });
 
@@ -1733,6 +1860,10 @@ apiRouter.get('/encounters/:id/interview', async (req: Request, res: Response) =
 
 apiRouter.post('/encounters/:id/interview/complete', async (req: Request, res: Response) => {
   const completedState = await adaptiveInterviewService.completeInterview(req.params.id);
+  const enc = clinicalStore.getEncounter(req.params.id);
+  if (enc) {
+    await sqlitePrototypeStore.upsertEncounter(enc);
+  }
   const finishMsg = 'Clinical interview completed and structured.';
   const questionObj: StandardizedQuestion = {
     id: 'Q_COMPLETED',
@@ -1810,4 +1941,319 @@ apiRouter.post('/medical/summary', async (req: Request, res: Response) => {
     res.status(500).json({ error: error.message || 'Failed to generate summary' });
   }
 });
+
+// ==========================================
+// 13. Build for Bharat Voice-First & Zero-Key Endpoints
+// ==========================================
+apiRouter.get('/bharat/status', async (req: Request, res: Response) => {
+  try {
+    const modeQuery = typeof req.query.mode === 'string' ? req.query.mode : 'ai4bharat_local';
+    const requestedMode: OperatingMode =
+      modeQuery === 'browser_voice' || modeQuery === 'demo' ? modeQuery : 'ai4bharat_local';
+
+    const [bharatStatus, sqliteHealth, asrStatus, ttsStatus] = await Promise.all([
+      getBharatSystemStatus(requestedMode),
+      sqlitePrototypeStore.healthCheck(),
+      indicConformerAdapter.getStatus(),
+      indicTtsAdapter.getStatus(),
+    ]);
+
+    const zeroKeyMode = !process.env.GEMINI_API_KEY?.trim();
+
+    res.json({
+      success: true,
+      data: {
+        bharatReady: true,
+        zeroKeyMode,
+        zeroKeyClinicalEngineReady: true,
+        supportedLanguages: ['hi', 'en', 'hinglish', 'mr', 'bn', 'gu', 'ta', 'te'],
+        voiceModes: ['ai4bharat_local', 'browser_voice', 'demo'],
+        sqlite: sqliteHealth,
+        ...bharatStatus,
+        providers: {
+          ...bharatStatus.providers,
+          asr: asrStatus,
+          tts: ttsStatus,
+        },
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: { message: err?.message || 'Failed to inspect Build for Bharat status.' },
+    });
+  }
+});
+
+apiRouter.get('/bharat/demo/scenarios', (_req: Request, res: Response) => {
+  res.json({
+    success: true,
+    syntheticOnly: true,
+    data: DEMO_SCENARIOS,
+  });
+});
+
+apiRouter.post('/bharat/translate', async (req: Request, res: Response) => {
+  try {
+    const { text, sourceLanguage, targetLanguage, sourceLang, targetLang } = req.body || {};
+    if (!text || typeof text !== 'string' || !text.trim()) {
+      return res.status(400).json({
+        success: false,
+        error: { message: 'text is required for translation.' },
+      });
+    }
+
+    const src = String(sourceLanguage || sourceLang || 'hi');
+    const tgt = String(targetLanguage || targetLang || 'en');
+    const result = await indicTrans2Adapter.translate(text, src, tgt);
+
+    res.json({
+      success: result.success,
+      data: result,
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: { message: err?.message || 'Translation failed.' },
+    });
+  }
+});
+
+apiRouter.post('/encounters/:id/interview/confirm', async (req: Request, res: Response) => {
+  const encounter = clinicalStore.getEncounter(req.params.id);
+  if (!encounter) {
+    return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
+  }
+
+  const { action, field, value, transcript, language } = req.body || {};
+  if (action !== 'confirm' && action !== 'correct' && action !== 'repeat') {
+    return res.status(400).json({
+      success: false,
+      error: { message: "action must be one of 'confirm', 'correct', or 'repeat'." },
+    });
+  }
+
+  const effectiveLanguage = String(language || encounter.language || 'en');
+  const state = await adaptiveInterviewService.getOrCreateState(encounter.id, effectiveLanguage);
+  const currentStructured: Record<string, any> = {
+    ...((encounter as any).structuredHistory || {}),
+    ...(state.knownInformation || {}),
+  };
+
+  if (action === 'repeat') {
+    const confirmationSummary =
+      currentStructured.confirmationSummary || generateConfirmationSummary(currentStructured, effectiveLanguage);
+    const readBackMessage = effectiveLanguage.startsWith('hi')
+      ? `मैं फिर से दोहरा रहा हूँ—आपने बताया कि ${confirmationSummary}। क्या यह जानकारी सही है?`
+      : `Let me repeat that: You mentioned that you have had ${confirmationSummary}. Is that correct?`;
+
+    return res.json({
+      success: true,
+      data: {
+        action: 'repeat',
+        confirmed: false,
+        confirmationSummary,
+        readBackMessage,
+        structuredHistory: currentStructured,
+        encounter,
+      },
+    });
+  }
+
+  if (action === 'correct') {
+    let updatedStructured: Record<string, any>;
+    if (field && typeof field === 'string') {
+      updatedStructured = applyStructuredCorrection(
+        currentStructured,
+        field,
+        value !== undefined ? value : transcript ?? '',
+        effectiveLanguage
+      );
+    } else if (transcript && typeof transcript === 'string' && transcript.trim()) {
+      const turn = processDeterministicTurn({
+        history: [],
+        latestAnswer: transcript.trim(),
+        questionNumber: state.questionCount || 1,
+        structuredHistory: {
+          ...currentStructured,
+          awaitingConfirmation: true,
+          _lastAskedField: 'correction',
+        },
+        language: effectiveLanguage,
+      });
+      updatedStructured = {
+        ...(turn.structuredHistory || currentStructured),
+        confirmedByPatient: false,
+      };
+      updatedStructured.confirmationSummary = generateConfirmationSummary(updatedStructured, effectiveLanguage);
+    } else {
+      return res.status(400).json({
+        success: false,
+        error: { message: 'field/value or transcript is required when action is correct.' },
+      });
+    }
+
+    state.knownInformation = { ...updatedStructured };
+    state.updatedAt = new Date().toISOString();
+    (encounter as any).structuredHistory = updatedStructured;
+
+    if (updatedStructured.chiefComplaint) {
+      encounter.history.chiefComplaint = {
+        value: String(updatedStructured.chiefComplaint),
+        duration: String(
+          updatedStructured.duration ||
+            updatedStructured.onset ||
+            encounter.history.chiefComplaint?.duration ||
+            'Reported'
+        ),
+        source: 'PATIENT_VOICE',
+        confidence: 0.95,
+      };
+    }
+    if (updatedStructured.onset || updatedStructured.duration) {
+      encounter.history.hpi.onset = String(updatedStructured.onset || updatedStructured.duration);
+    }
+    if (Array.isArray(updatedStructured.associatedSymptoms)) {
+      encounter.history.hpi.associatedSymptoms = updatedStructured.associatedSymptoms;
+    }
+
+    clinicalStore.updateEncounter(encounter.id, {
+      history: encounter.history,
+      ...({ structuredHistory: updatedStructured } as any),
+    });
+    clinicalStore.logAudit(encounter.patientId, 'PATIENT', 'PATIENT_HISTORY_CORRECTED', 'ClinicalEncounter', encounter.id, {
+      field,
+      value,
+      transcript,
+    });
+    await sqlitePrototypeStore.upsertEncounter(encounter);
+
+    const confirmationSummary =
+      updatedStructured.confirmationSummary || generateConfirmationSummary(updatedStructured, effectiveLanguage);
+    const readBackMessage = effectiveLanguage.startsWith('hi')
+      ? `अपडेट किया गया विवरण: ${confirmationSummary}। क्या यह जानकारी सही है?`
+      : `Updated summary: You mentioned that you have had ${confirmationSummary}. Is that correct?`;
+
+    return res.json({
+      success: true,
+      data: {
+        action: 'correct',
+        confirmed: false,
+        confirmationSummary,
+        readBackMessage,
+        structuredHistory: updatedStructured,
+        encounter,
+      },
+    });
+  }
+
+  // action === 'confirm'
+  const confirmationSummary =
+    currentStructured.confirmationSummary || generateConfirmationSummary(currentStructured, effectiveLanguage);
+  const updatedStructured: Record<string, any> = {
+    ...currentStructured,
+    confirmedByPatient: true,
+    awaitingConfirmation: false,
+    confirmationSummary,
+  };
+  delete updatedStructured._lastAskedField;
+
+  state.knownInformation = { ...updatedStructured };
+  state.updatedAt = new Date().toISOString();
+  (encounter as any).structuredHistory = updatedStructured;
+
+  clinicalStore.updateEncounter(encounter.id, {
+    history: encounter.history,
+    ...({ structuredHistory: updatedStructured } as any),
+  });
+  clinicalStore.logAudit(encounter.patientId, 'PATIENT', 'PATIENT_HISTORY_CONFIRMED', 'ClinicalEncounter', encounter.id);
+  await sqlitePrototypeStore.upsertEncounter(encounter);
+
+  return res.json({
+    success: true,
+    data: {
+      action: 'confirm',
+      confirmed: true,
+      confirmedByPatient: true,
+      confirmationSummary,
+      structuredHistory: updatedStructured,
+      encounter,
+    },
+  });
+});
+
+apiRouter.get('/encounters/:id/export-json', async (req: Request, res: Response) => {
+  const encounter = clinicalStore.getEncounter(req.params.id);
+  if (!encounter) {
+    return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
+  }
+
+  const state = await adaptiveInterviewService.getOrCreateState(encounter.id, encounter.language);
+  const sh: Record<string, any> = {
+    ...((encounter as any).structuredHistory || {}),
+    ...(state.knownInformation || {}),
+  };
+
+  const preferredLanguage = encounter.language || 'en';
+  const consentStatus = encounter.consent?.status || 'PENDING';
+  const chiefComplaint = String(sh.chiefComplaint || encounter.history?.chiefComplaint?.value || '');
+  const chiefComplaintOriginal = String(
+    (encounter as any).chiefComplaintOriginal ||
+      sh.chiefComplaintOriginal ||
+      encounter.history?.chiefComplaint?.value ||
+      ''
+  );
+  const symptomOnset = String(sh.onset || encounter.history?.hpi?.onset || '');
+  const duration = String(sh.duration || encounter.history?.chiefComplaint?.duration || '');
+  const severity = String(
+    sh.severity ?? (encounter.history?.hpi?.severity !== undefined ? encounter.history.hpi.severity : '')
+  );
+  const progression = String(sh.progression || '');
+  const associatedSymptoms: string[] = Array.isArray(sh.associatedSymptoms)
+    ? sh.associatedSymptoms
+    : encounter.history?.hpi?.associatedSymptoms || [];
+  const medicationHistory: string[] = Array.isArray(sh.medications)
+    ? sh.medications
+    : (encounter.history?.medications || []).map((m) => m.name).filter(Boolean);
+  const patientConfirmedSummary = sh.confirmedByPatient
+    ? sh.confirmationSummary || generateConfirmationSummary(sh, preferredLanguage)
+    : null;
+  const redFlagWarnings: string[] = Array.from(
+    new Set([
+      ...(Array.isArray(sh.redFlags) ? sh.redFlags : []),
+      ...(encounter.alerts || []).map((a) => a.description || a.title).filter(Boolean),
+    ])
+  );
+  const operatingMode: OperatingMode | string =
+    (encounter as any).operatingMode ||
+    (process.env.INDICCONFORMER_ENDPOINT?.trim() ? 'ai4bharat_local' : 'browser_voice');
+
+  const exportPayload = {
+    encounterId: encounter.id,
+    patientId: encounter.patientId,
+    preferredLanguage,
+    consentStatus,
+    chiefComplaint,
+    chiefComplaintOriginal,
+    symptomOnset,
+    duration,
+    severity,
+    progression,
+    associatedSymptoms,
+    medicationHistory,
+    confirmedByPatient: Boolean(sh.confirmedByPatient),
+    patientConfirmedSummary,
+    redFlagWarnings,
+    nonDiagnosticNotice:
+      'Structured patient-reported clinical history for healthcare worker review. Not a medical diagnosis.',
+    operatingMode,
+  };
+
+  res.json({
+    success: true,
+    data: exportPayload,
+    ...exportPayload,
+  });
+});
+
 

@@ -203,6 +203,10 @@ async function startServer() {
     liveVoiceSessionManager.handleConnection(ws, request);
   });
 
+  // Expose audio comparison samples
+  const audioSamplesPath = path.join(process.cwd(), 'public', 'audio-samples');
+  app.use('/audio-samples', express.static(audioSamplesPath));
+
   // Vite middleware in development or static serve in production
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');

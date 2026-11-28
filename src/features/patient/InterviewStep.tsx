@@ -24,10 +24,21 @@ import {
   Headphones,
   Zap,
   Play,
+  Edit3,
+  RotateCw,
+  Radio,
 } from 'lucide-react';
 import { ClinicalEncounter, LanguageCode, InterviewState } from '../../types/client';
 import { api } from '../../services/api';
+import { SpeechService } from '../../services/speech';
+import {
+  detectVoiceCapabilities,
+  startSingleTurnVoiceRecognition,
+  SingleTurnVoiceHandle,
+  VoiceCapabilities,
+} from '../../services/bharatVoiceBridge';
 import { LiveVoiceClient, LiveVoiceState, DetailedVoiceState } from '../../services/liveVoiceClient';
+import { VoiceComparisonModal } from './VoiceComparisonModal';
 
 export type VoiceState =
   | 'idle'
@@ -87,12 +98,25 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
   const [selectedVoiceLang, setSelectedVoiceLang] = useState<'auto' | 'hi' | 'en' | 'hinglish'>(isHindi ? 'hi' : 'auto');
 
   // Voice Persona & Audio Settings
-  const [selectedVoice, setSelectedVoice] = useState<'Sulafat' | 'Aoede' | 'Sadaltager' | 'Achird' | 'Kore'>('Sulafat');
+  const [selectedVoice, setSelectedVoice] = useState<string>('en-IN-NeerjaNeural');
   const [speechSpeed, setSpeechSpeed] = useState<number>(1.0);
   const [isSpeakerMuted, setIsSpeakerMuted] = useState<boolean>(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
   const [providerType, setProviderType] = useState<'gemini-live' | 'fallback'>('gemini-live');
   const [testAudioPlaying, setTestAudioPlaying] = useState<boolean>(false);
+  const [isComparisonOpen, setIsComparisonOpen] = useState<boolean>(false);
+
+  // Build for Bharat Mode, Capability & Confirmation State
+  const [voiceCaps, setVoiceCaps] = useState<VoiceCapabilities>(() => detectVoiceCapabilities());
+  const [bharatStatus, setBharatStatus] = useState<any>(null);
+  const [demoScenarios, setDemoScenarios] = useState<any[]>([]);
+  const [operatingMode, setOperatingMode] = useState<'live' | 'demo'>('live');
+  const [isSingleTurnListening, setIsSingleTurnListening] = useState<boolean>(false);
+  const [showCorrectionForm, setShowCorrectionForm] = useState<boolean>(false);
+  const [correctionField, setCorrectionField] = useState<string>('duration');
+  const [correctionValue, setCorrectionValue] = useState<string>('');
+  const [confirmActionLoading, setConfirmActionLoading] = useState<boolean>(false);
+  const [confirmNotice, setConfirmNotice] = useState<string | null>(null);
 
   // Emergency Routing State
   const [emergencyData, setEmergencyData] = useState<{
@@ -126,6 +150,7 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
   const lastSubmittedTranscriptRef = useRef<string>('');
   const lastSubmittedTimeRef = useRef<number>(0);
   const processPatientMessageRef = useRef<((msg: string, source: 'text' | 'voice') => Promise<void>) | null>(null);
+  const singleTurnHandleRef = useRef<SingleTurnVoiceHandle | null>(null);
 
   // Scroll to bottom when new messages arrive
   useEffect(() => {
@@ -327,6 +352,8 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
     }
 
     return () => {
+      singleTurnHandleRef.current?.abort();
+      singleTurnHandleRef.current = null;
       if (liveVoiceClientRef.current) {
         liveVoiceClientRef.current.disconnect();
         liveVoiceClientRef.current = null;
@@ -334,11 +361,124 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
     };
   }, [encounter?.id, initLiveVoiceSession]);
 
+  // Detect browser voice capabilities & fetch Build for Bharat status + demo scenarios
+  useEffect(() => {
+    const caps = detectVoiceCapabilities();
+    setVoiceCaps(caps);
+    if (!caps.speechRecognition) {
+      setShowTextInput(true);
+    }
+
+    let cancelled = false;
+    api
+      .getBharatStatus()
+      .then((res) => {
+        if (!cancelled) {
+          setBharatStatus(res?.data ?? res ?? null);
+        }
+      })
+      .catch((err) => {
+        console.warn('[InterviewStep] getBharatStatus unavailable:', err);
+      });
+
+    api
+      .getBharatDemoScenarios()
+      .then((res) => {
+        if (!cancelled && Array.isArray(res?.data)) {
+          setDemoScenarios(res.data);
+        }
+      })
+      .catch((err) => {
+        console.warn('[InterviewStep] getBharatDemoScenarios unavailable:', err);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Automatically reveal text input when in fallback mode without browser SpeechRecognition
+  useEffect(() => {
+    if (providerType === 'fallback' && !voiceCaps.speechRecognition) {
+      setShowTextInput(true);
+    }
+  }, [providerType, voiceCaps.speechRecognition]);
+
+  // Trigger single-turn browser Web Speech recognition (used in fallback mode)
+  const startFallbackVoiceTurn = () => {
+    if (isSingleTurnListening) {
+      singleTurnHandleRef.current?.stop();
+      setIsSingleTurnListening(false);
+      setVoiceState('listening');
+      return;
+    }
+
+    if (!voiceCaps.speechRecognition) {
+      setShowTextInput(true);
+      setSpeechNotice('Browser voice input is unavailable in this browser.');
+      return;
+    }
+
+    const langParam = selectedVoiceLang === 'auto' ? language : selectedVoiceLang;
+    setIsSingleTurnListening(true);
+    setVoiceState('patient-speaking');
+    setSpeechNotice(isHindi ? '🎤 बोलिए... सुन रहे हैं' : '🎤 Listening... Speak your answer now');
+
+    const handle = startSingleTurnVoiceRecognition(
+      langParam,
+      (interim) => {
+        setSpeechNotice(interim);
+      },
+      (finalTranscript) => {
+        setIsSingleTurnListening(false);
+        singleTurnHandleRef.current = null;
+        processPatientMessageRef.current?.(finalTranscript, 'voice');
+      },
+      (errMsg) => {
+        setIsSingleTurnListening(false);
+        singleTurnHandleRef.current = null;
+        setVoiceState('listening');
+        setShowTextInput(true);
+        setSpeechNotice(errMsg || 'Browser voice input is unavailable in this browser.');
+      }
+    );
+
+    if (!handle) {
+      setIsSingleTurnListening(false);
+      setVoiceState('listening');
+      setShowTextInput(true);
+    } else {
+      singleTurnHandleRef.current = handle;
+    }
+  };
+
+  // Toggle between Live Voice and Demo Mode in 1 click
+  const handleToggleOperatingMode = () => {
+    setOperatingMode((prev) => {
+      const next = prev === 'live' ? 'demo' : 'live';
+      if (next === 'demo') {
+        singleTurnHandleRef.current?.abort();
+        singleTurnHandleRef.current = null;
+        setIsSingleTurnListening(false);
+        setSpeechNotice('Demo mode is active. Responses are simulated.');
+      } else {
+        setSpeechNotice(isHindi ? 'लाइव वॉइस मोड सक्रिय' : 'Live Voice mode active');
+      }
+      return next;
+    });
+  };
+
   // Handle Primary Microphone Button:
+  // - If providerType === 'fallback': run single-turn browser voice recognition (or text fallback)
   // - If MediKiosk is speaking: trigger immediate barge-in!
   // - If error: reconnect
   // - If listening: reassure user mic is active (NEVER accidentally mute!)
   const handleMicButtonClick = () => {
+    if (providerType === 'fallback') {
+      startFallbackVoiceTurn();
+      return;
+    }
+
     if (!liveVoiceClientRef.current) {
       initLiveVoiceSession();
       return;
@@ -386,11 +526,12 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
   };
 
   // Change Voice Persona
-  const handleVoiceChange = (voice: 'Sulafat' | 'Aoede' | 'Sadaltager' | 'Achird' | 'Kore') => {
+  const handleVoiceChange = (voice: string) => {
     setSelectedVoice(voice);
     liveVoiceClientRef.current?.setVoiceName(voice);
+    const friendlyName = voice.includes('Prabhat') ? 'Prabhat (Male)' : voice.includes('Swara') ? 'Swara (Hindi)' : 'Neerja (Female)';
     setSpeechNotice(
-      isHindi ? `वॉयस बदली गई: ${voice}` : `Voice changed to: ${voice}`
+      isHindi ? `वॉयस बदली गई: ${friendlyName}` : `Voice changed to: ${friendlyName}`
     );
   };
 
@@ -477,8 +618,18 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
     }
 
     try {
-      if (liveVoiceClientRef.current) {
-        liveVoiceClientRef.current.sendTextMessage(cleanMessage);
+      const wsClient = liveVoiceClientRef.current;
+      const wsState = wsClient?.getState();
+      const canSendViaWs =
+        operatingMode !== 'demo' &&
+        Boolean(wsClient) &&
+        wsState !== 'idle' &&
+        wsState !== 'error' &&
+        wsState !== 'connecting' &&
+        !(providerType === 'fallback' && source === 'voice');
+
+      if (canSendViaWs && wsClient) {
+        wsClient.sendTextMessage(cleanMessage);
       } else if (encounter?.id) {
         const langParam = selectedVoiceLang === 'auto' ? language : selectedVoiceLang;
         const res = await api.respondAdaptiveInterview(encounter.id, cleanMessage, langParam);
@@ -493,6 +644,9 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
               ...prev,
               { role: 'ASSISTANT', content: aiMsg, timestamp: new Date().toISOString() },
             ]);
+            if (!isSpeakerMuted) {
+              SpeechService.speak(aiMsg, langParam === 'hi' ? 'hi' : 'en');
+            }
           }
           if (res.data.interviewStatus === 'EMERGENCY' || res.data.isEmergency || res.data.emergencyAlert) {
             console.warn('[InterviewStep] Emergency detected in REST response:', res.data);
@@ -509,6 +663,14 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
                 ? 'कैजुअल्टी प्राथमिकता: कृपया शांत रहें और कैजुअल्टी डेस्क पर जाएं'
                 : 'Casualty referral noted — please proceed to the Casualty desk'
             );
+          } else if (
+            res.data.interviewStatus === 'COMPLETED' ||
+            res.data.status === 'COMPLETED' ||
+            res.data.completionDetected
+          ) {
+            setIsCompleted(true);
+            setVoiceState('completed');
+            setDetailedState('COMPLETED');
           }
         }
         isProcessingRef.current = false;
@@ -536,6 +698,101 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
     console.log('[TEXT INPUT] Submit triggered');
     console.log('[TEXT INPUT] Calling unified message handler');
     processPatientMessage(raw, 'text');
+  };
+
+  // Patient Read-Back Confirmation / Correction / Repeat Handler
+  const handleInterviewConfirmAction = async (
+    action: 'confirm' | 'correct' | 'repeat'
+  ) => {
+    if (!encounter?.id || confirmActionLoading) return;
+    if (action === 'correct' && !correctionValue.trim()) {
+      setConfirmNotice(
+        isHindi ? 'कृपया सुधार का नया विवरण लिखें।' : 'Please enter the updated detail before saving.'
+      );
+      return;
+    }
+
+    setConfirmActionLoading(true);
+    setConfirmNotice(null);
+    const langParam = selectedVoiceLang === 'auto' ? language : selectedVoiceLang;
+
+    try {
+      const res = await api.confirmOrCorrectInterview(encounter.id, {
+        action,
+        ...(action === 'correct' ? { field: correctionField, value: correctionValue.trim() } : {}),
+        language: langParam,
+      });
+
+      const responseData = res?.data;
+      if (responseData?.encounter) {
+        onStateUpdated(responseData.encounter);
+      }
+      if (responseData?.state || responseData?.interviewState) {
+        setInterviewState(responseData.state || responseData.interviewState);
+      }
+
+      const spokenText =
+        responseData?.message ||
+        responseData?.summary ||
+        responseData?.confirmationSummary ||
+        (interviewState as any)?.confirmationSummary ||
+        currentQuestionStr;
+
+      if (action === 'repeat') {
+        if (spokenText) {
+          setCurrentQuestionStr(spokenText);
+          if (!isSpeakerMuted) {
+            SpeechService.speak(spokenText, langParam === 'hi' ? 'hi' : 'en');
+          }
+        }
+        setConfirmNotice(isHindi ? 'सारांश फिर से सुनाया गया।' : 'Summary repeated aloud.');
+      } else if (action === 'correct') {
+        setShowCorrectionForm(false);
+        setCorrectionValue('');
+        if (spokenText) {
+          setCurrentQuestionStr(spokenText);
+          setMessages((prev) => [
+            ...prev,
+            { role: 'ASSISTANT', content: spokenText, timestamp: new Date().toISOString() },
+          ]);
+          if (!isSpeakerMuted) {
+            SpeechService.speak(spokenText, langParam === 'hi' ? 'hi' : 'en');
+          }
+        }
+        setConfirmNotice(isHindi ? 'सुधार सुरक्षित कर लिया गया।' : 'Correction saved for physician review.');
+      } else if (action === 'confirm') {
+        setShowCorrectionForm(false);
+        setIsCompleted(true);
+        setVoiceState('completed');
+        setDetailedState('COMPLETED');
+        if (spokenText && !isSpeakerMuted) {
+          SpeechService.speak(spokenText, langParam === 'hi' ? 'hi' : 'en');
+        }
+        setConfirmNotice(
+          isHindi ? 'विवरण की पुष्टि हो गई है। अब आगे बढ़ सकते हैं।' : 'Details confirmed. Ready to proceed.'
+        );
+      }
+    } catch (err) {
+      console.error('[InterviewStep] confirmOrCorrectInterview error:', err);
+      if (action === 'repeat') {
+        const fallbackSummary =
+          (interviewState as any)?.confirmationSummary ||
+          currentQuestionStr ||
+          (isHindi ? 'आपकी जानकारी तैयार है।' : 'Your clinical intake details are ready for review.');
+        if (!isSpeakerMuted) {
+          SpeechService.speak(fallbackSummary, langParam === 'hi' ? 'hi' : 'en');
+        }
+        setConfirmNotice(isHindi ? 'सारांश सुनाया गया।' : 'Summary read aloud.');
+      } else {
+        setConfirmNotice(
+          isHindi
+            ? 'विवरण अपडेट करने में त्रुटि हुई। कृपया पुनः प्रयास करें।'
+            : 'Unable to reach confirmation service. Please try again.'
+        );
+      }
+    } finally {
+      setConfirmActionLoading(false);
+    }
   };
 
   // Emergency Staff Alert Action
@@ -669,6 +926,63 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
       ? 'नमस्ते! मेडीकियोस्क में आपका स्वागत है। आज आपको क्या परेशानी या लक्षण महसूस हो रहे हैं?'
       : 'Hello! Welcome to MediKiosk. What symptoms or health concerns are you experiencing today?');
 
+  const isLocalAi4BharatReady = Boolean(
+    bharatStatus?.capabilities?.localIndicAsrReady || bharatStatus?.effectiveMode === 'ai4bharat_local'
+  );
+  const activeModeLabel =
+    operatingMode === 'demo'
+      ? 'Demo Mode'
+      : isLocalAi4BharatReady
+      ? 'AI4Bharat Local'
+      : 'Browser Voice';
+
+  const builtInDemoChips: Array<{ id: string; label: string; text: string; isRedFlag?: boolean }> = [
+    {
+      id: 'demo-hi-fever',
+      label: 'Hindi: बुखार और सिरदर्द',
+      text: 'मुझे कल से बुखार है और सिर में दर्द हो रहा है',
+    },
+    {
+      id: 'demo-en-cough',
+      label: 'English: Dry cough & throat pain',
+      text: 'I have had a dry cough and mild throat pain for three days',
+    },
+    {
+      id: 'demo-red-flag',
+      label: 'Red-Flag: Chest pain emergency',
+      text: 'I have severe chest pain with sweating and shortness of breath',
+      isRedFlag: true,
+    },
+  ];
+
+  const scenarioFollowUpChips: Array<{ id: string; label: string; text: string; isRedFlag?: boolean }> = [];
+  demoScenarios.forEach((sc: any) => {
+    const patientTurns = Array.isArray(sc?.turns)
+      ? sc.turns.filter((t: any) => t?.speaker === 'patient' && t?.text)
+      : [];
+    patientTurns.forEach((t: any, idx: number) => {
+      const alreadyPresent = builtInDemoChips.some((c) => c.text === t.text) ||
+        scenarioFollowUpChips.some((c) => c.text === t.text);
+      if (!alreadyPresent) {
+        scenarioFollowUpChips.push({
+          id: `${sc.id || 'sc'}-${idx}`,
+          label: t.text.length > 36 ? `${t.text.slice(0, 34)}…` : t.text,
+          text: t.text,
+          isRedFlag: sc.expectedOutcome === 'urgent_stop',
+        });
+      }
+    });
+  });
+
+  const allDemoChips = [...builtInDemoChips, ...scenarioFollowUpChips];
+
+  const showConfirmationPanel =
+    !emergencyData?.detected &&
+    (Boolean((interviewState as any)?.awaitingConfirmation) ||
+      (interviewState as any)?.status === 'CONFIRMATION' ||
+      (interviewState as any)?.status === 'READY_FOR_PATIENT_REVIEW' ||
+      isCompleted);
+
   return (
     <div className="max-w-3xl mx-auto w-full px-4 sm:px-6 py-2 flex flex-col items-center space-y-6 animate-in fade-in duration-300">
       {/* 1. Priority Red Flag Alert Banner */}
@@ -684,6 +998,85 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
                 ? 'आपके लक्षणों में प्राथमिकता संकेत पाए गए हैं। डॉक्टर को त्वरित सूचना भेज दी गई है।'
                 : 'Your symptoms contain priority indicators that have been highlighted for the attending physician.'}
             </span>
+          </div>
+        </div>
+      )}
+
+      {/* 1.5 Compact Operating Mode & AI4Bharat Status Banner */}
+      <div className="w-full bg-white border border-slate-200/90 rounded-2xl px-4 py-3 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold border ${
+                operatingMode === 'demo'
+                  ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                  : isLocalAi4BharatReady
+                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  : 'bg-teal-50 text-teal-800 border-teal-200'
+              }`}
+            >
+              <Radio className="w-3 h-3" />
+              <span>{activeModeLabel}</span>
+            </span>
+
+            {!isLocalAi4BharatReady && (
+              <span className="text-[11px] font-medium text-slate-500">
+                AI4Bharat speech recognition is not configured.
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] font-medium text-slate-600">
+            {!voiceCaps.speechRecognition && (
+              <span className="text-amber-700">Browser voice input is unavailable in this browser.</span>
+            )}
+            {operatingMode === 'demo' && (
+              <span className="text-indigo-700 font-semibold">Demo mode is active. Responses are simulated.</span>
+            )}
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={handleToggleOperatingMode}
+          className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold border transition-all cursor-pointer shrink-0 ${
+            operatingMode === 'demo'
+              ? 'bg-teal-700 hover:bg-teal-800 text-white border-teal-700'
+              : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border-indigo-200'
+          }`}
+        >
+          {operatingMode === 'demo'
+            ? (isHindi ? 'लाइव वॉइस पर जाएं' : 'Switch to Live Voice')
+            : (isHindi ? 'डेमो मोड चलाएं' : 'Switch to Demo Mode')}
+        </button>
+      </div>
+
+      {/* Demo Mode Quick Synthetic Utterance Chips */}
+      {operatingMode === 'demo' && !isCompleted && !emergencyData?.detected && (
+        <div className="w-full bg-indigo-50/60 border border-indigo-200/80 rounded-2xl p-3.5 space-y-2">
+          <div className="flex items-center justify-between text-[11px] font-bold text-indigo-900">
+            <span>
+              {isHindi
+                ? 'डेमो नमूना वाक्य (भेजने के लिए टैप करें):'
+                : 'Demo Utterances (tap to send):'}
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {allDemoChips.map((chip) => (
+              <button
+                key={chip.id}
+                type="button"
+                disabled={submitting}
+                onClick={() => processPatientMessage(chip.text, 'text')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all cursor-pointer disabled:opacity-50 ${
+                  chip.isRedFlag
+                    ? 'bg-rose-50 hover:bg-rose-100 text-rose-800 border-rose-200'
+                    : 'bg-white hover:bg-indigo-100/70 text-slate-800 border-indigo-200'
+                }`}
+              >
+                {chip.text}
+              </button>
+            ))}
           </div>
         </div>
       )}
@@ -1128,7 +1521,11 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
                 <Mic className="w-5 h-5" />
               )}
               <span>
-                {voiceState === 'speaking'
+                {providerType === 'fallback'
+                  ? isSingleTurnListening
+                    ? (isHindi ? 'सुन रहे हैं...' : 'Listening...')
+                    : (isHindi ? 'उत्तर बोलें' : 'Speak Answer')
+                  : voiceState === 'speaking'
                   ? (isHindi ? 'बोलें (टोकें)' : 'Tap to Interrupt')
                   : voiceState === 'patient-speaking'
                   ? (isHindi ? 'सुन रहे हैं...' : 'Hearing You...')
@@ -1241,6 +1638,15 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
                   <Play className={`w-3.5 h-3.5 ${testAudioPlaying ? 'animate-spin' : ''}`} />
                   <span>{testAudioPlaying ? (isHindi ? 'टेस्ट जारी...' : 'Testing...') : (isHindi ? 'ऑडियो टेस्ट' : 'Test Audio')}</span>
                 </button>
+
+                <button
+                  type="button"
+                  onClick={() => setIsComparisonOpen(true)}
+                  className="px-3.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200/80 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-all shadow-2xs"
+                >
+                  <Headphones className="w-3.5 h-3.5" />
+                  <span>{isHindi ? 'वॉयस तुलना (5 वाक्य)' : 'Compare Voices (5 Sentences)'}</span>
+                </button>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
@@ -1252,10 +1658,10 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
                   </label>
                   <div className="grid grid-cols-2 gap-2">
                     {[
-                      { id: 'Sulafat', label: 'Sulafat', desc: isHindi ? 'सहानुभूतिपूर्ण (Warm)' : 'Warm & Empathetic' },
-                      { id: 'Sadaltager', label: 'Sadaltager', desc: isHindi ? 'पेशेवर (Expert)' : 'Professional' },
-                      { id: 'Aoede', label: 'Aoede', desc: isHindi ? 'स्पष्ट (Clear)' : 'Clear & Breezy' },
-                      { id: 'Achird', label: 'Achird', desc: isHindi ? 'मित्रवत (Calm)' : 'Calm & Friendly' },
+                      { id: 'en-IN-NeerjaNeural', label: 'Neerja', desc: isHindi ? 'सहानुभूतिपूर्ण (Indian Female)' : 'Warm & Reassuring (Female)' },
+                      { id: 'en-IN-PrabhatNeural', label: 'Prabhat', desc: isHindi ? 'पेशेवर (Indian Male)' : 'Clear & Professional (Male)' },
+                      { id: 'en-IN-NeerjaExpressiveNeural', label: 'Neerja Expressive', desc: isHindi ? 'भावपूर्ण (Expressive)' : 'Empathetic & Dynamic' },
+                      { id: 'hi-IN-SwaraNeural', label: 'Swara (Hindi)', desc: isHindi ? 'प्राकृतिक हिंदी (Hindi)' : 'Empathetic Hindi (Female)' },
                     ].map((v) => (
                       <button
                         key={v.id}
@@ -1358,6 +1764,104 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
         </>
       )}
 
+      {/* 7.5 Patient Confirmation / Correction / Repeat Panel */}
+      {showConfirmationPanel && (
+        <div className="w-full bg-white border border-teal-200 rounded-3xl p-5 sm:p-6 shadow-sm space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h4 className="text-sm sm:text-base font-extrabold text-slate-900">
+                {isHindi ? 'जानकारी की पुष्टि या सुधार करें' : 'Confirm, Correct, or Repeat Details'}
+              </h4>
+              <p className="text-xs text-slate-500 font-medium">
+                {isHindi
+                  ? 'आगे बढ़ने से पहले कृपया जांच लें कि दर्ज की गई जानकारी सही है।'
+                  : 'Please review your captured symptoms before continuing.'}
+              </p>
+            </div>
+          </div>
+
+          {(interviewState as any)?.confirmationSummary && (
+            <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 text-xs sm:text-sm font-semibold text-slate-800">
+              {(interviewState as any).confirmationSummary}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              disabled={confirmActionLoading}
+              onClick={() => handleInterviewConfirmAction('confirm')}
+              className="px-4 py-2.5 bg-teal-700 hover:bg-teal-800 text-white text-xs font-extrabold rounded-xl flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              <span>{isHindi ? 'विवरण सही है (Confirm)' : 'Confirm Details'}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={confirmActionLoading}
+              onClick={() => setShowCorrectionForm((prev) => !prev)}
+              className="px-4 py-2.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 text-xs font-extrabold rounded-xl flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Edit3 className="w-4 h-4" />
+              <span>{isHindi ? 'विवरण बदलें (Correct)' : 'Correct a Detail'}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={confirmActionLoading}
+              onClick={() => handleInterviewConfirmAction('repeat')}
+              className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 text-xs font-extrabold rounded-xl flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <RotateCw className="w-4 h-4" />
+              <span>{isHindi ? 'सारांश दोहराएं (Repeat)' : 'Repeat Summary'}</span>
+            </button>
+          </div>
+
+          {showCorrectionForm && (
+            <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <select
+                  value={correctionField}
+                  onChange={(e) => setCorrectionField(e.target.value)}
+                  className="px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:border-teal-600 focus:outline-hidden"
+                >
+                  <option value="chiefComplaint">{isHindi ? 'मुख्य समस्या' : 'Chief Complaint'}</option>
+                  <option value="duration">{isHindi ? 'अवधि / शुरुआत' : 'Duration / Onset'}</option>
+                  <option value="severity">{isHindi ? 'तीव्रता' : 'Severity'}</option>
+                  <option value="progression">{isHindi ? 'स्थिति (बढ़/कम)' : 'Progression'}</option>
+                  <option value="medications">{isHindi ? 'दवाइयाँ' : 'Medications'}</option>
+                  <option value="associatedSymptoms">{isHindi ? 'अन्य लक्षण' : 'Associated Symptoms'}</option>
+                </select>
+                <input
+                  type="text"
+                  value={correctionValue}
+                  onChange={(e) => setCorrectionValue(e.target.value)}
+                  placeholder={isHindi ? 'सही जानकारी लिखें...' : 'Enter corrected value...'}
+                  className="sm:col-span-2 px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:border-teal-600 focus:outline-hidden"
+                />
+              </div>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  disabled={confirmActionLoading || !correctionValue.trim()}
+                  onClick={() => handleInterviewConfirmAction('correct')}
+                  className="px-4 py-2 bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold rounded-xl cursor-pointer disabled:opacity-50"
+                >
+                  {isHindi ? 'सुधार सहेजें' : 'Save Correction'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {confirmNotice && (
+            <div className="text-xs font-bold text-teal-800 bg-teal-50 border border-teal-200 rounded-xl px-3 py-2">
+              {confirmNotice}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* 8. Completed Banner */}
       {isCompleted && (
         <div className="w-full bg-teal-50/80 border border-teal-200 p-8 rounded-3xl text-center space-y-4 shadow-sm">
@@ -1382,6 +1886,14 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
           </button>
         </div>
       )}
+      {/* 9. Clinical Voice Comparison Modal */}
+      <VoiceComparisonModal
+        isOpen={isComparisonOpen}
+        onClose={() => setIsComparisonOpen(false)}
+        onSelectVoice={(v) => handleVoiceChange(v)}
+        currentVoice={selectedVoice}
+        isHindi={isHindi}
+      />
     </div>
   );
 };

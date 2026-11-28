@@ -87,7 +87,7 @@ export class LiveVoiceSession {
     this.ws = ws;
     this.encounterId = config.encounterId;
     this.language = config.language || 'en';
-    this.voiceName = config.voiceName || process.env.GEMINI_VOICE_NAME || 'Sulafat';
+    this.voiceName = config.voiceName || process.env.VOICE_NAME || 'en-IN-NeerjaNeural';
     this.speechRate = config.speechRate || 1.0;
 
     const apiKey = process.env.GEMINI_API_KEY || '';
@@ -176,7 +176,11 @@ VOICE & CLINICAL PERSONA:
           systemInstruction: { parts: [{ text: systemInstructionText }] },
           speechConfig: {
             voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: this.voiceName },
+              prebuiltVoiceConfig: {
+                voiceName: ['Aoede', 'Charon', 'Fenrir', 'Kore', 'Puck', 'Sulafat'].includes(this.voiceName)
+                  ? this.voiceName
+                  : (this.voiceName.toLowerCase().includes('prabhat') ? 'Charon' : 'Sulafat')
+              },
             },
           },
         },
@@ -243,7 +247,12 @@ VOICE & CLINICAL PERSONA:
       this.sendToClient({ type: 'TURN_COMPLETE', fullText: greetingText });
 
       // Synthesize audio greeting via TTS
-      const synthRes = await synthesizeSpeech(greetingText, this.language);
+      const synthRes = await synthesizeSpeech(
+        greetingText,
+        this.language,
+        this.voiceName.toLowerCase().includes('prabhat') || this.voiceName.toLowerCase().includes('madhur') ? 'male' : 'female',
+        this.voiceName
+      );
       if (synthRes.success && synthRes.audioBase64) {
         this.sendToClient({
           type: 'AUDIO_CHUNK',
@@ -461,7 +470,12 @@ VOICE & CLINICAL PERSONA:
       this.sendToClient({ type: 'TURN_COMPLETE', fullText: nextQuestion });
 
       // Synthesize audio
-      const synthRes = await synthesizeSpeech(nextQuestion, this.language);
+      const synthRes = await synthesizeSpeech(
+        nextQuestion,
+        this.language,
+        this.voiceName.toLowerCase().includes('prabhat') || this.voiceName.toLowerCase().includes('madhur') ? 'male' : 'female',
+        this.voiceName
+      );
       if (synthRes.success && synthRes.audioBase64) {
         this.sendToClient({
           type: 'AUDIO_CHUNK',
@@ -732,7 +746,7 @@ export class LiveVoiceSessionManager {
       const url = new URL(req.url || '', `${protocol}://${host}`);
       const encounterId = url.searchParams.get('encounterId');
       const language = url.searchParams.get('language') || 'en';
-      const voiceName = url.searchParams.get('voice') || url.searchParams.get('voiceName') || 'Sulafat';
+      const voiceName = url.searchParams.get('voice') || url.searchParams.get('voiceName') || 'en-IN-NeerjaNeural';
       const speechRate = parseFloat(url.searchParams.get('speed') || '1.0');
 
       if (!encounterId) {

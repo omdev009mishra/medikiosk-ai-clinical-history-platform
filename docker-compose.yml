@@ -11,9 +11,15 @@ services:
       - NODE_ENV=production
       - PORT=3000
       - DEPLOYMENT_MODE=${DEPLOYMENT_MODE:-LOCAL_HOSPITAL}
-      - DATABASE_URL=${DATABASE_URL:-postgresql://medikiosk:medikiosk_local_secret@postgres:5432/medikiosk_db}
+      - MEDIKIOSK_MODE=${MEDIKIOSK_MODE:-browser_voice}
+      - DATA_DIR=/app/data
+      - DATABASE_URL=${DATABASE_URL:-}
       - SPEECH_SERVICE_URL=${SPEECH_SERVICE_URL:-http://whisper:8001}
       - OCR_SERVICE_URL=${OCR_SERVICE_URL:-http://ocr:8002}
+      - INDICCONFORMER_ENDPOINT=${INDICCONFORMER_ENDPOINT:-}
+      - INDICTTS_ENDPOINT=${INDICTTS_ENDPOINT:-}
+      - INDICTRANS2_ENDPOINT=${INDICTRANS2_ENDPOINT:-}
+      - AIRAVATA_ENDPOINT=${AIRAVATA_ENDPOINT:-}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - CLOUD_API_URL=${CLOUD_API_URL:-https://medikioskai.online}
       - CLOUD_SYNC_SECRET=${CLOUD_SYNC_SECRET:-}
@@ -26,7 +32,13 @@ services:
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
     volumes:
-      - medikiosk_uploads:/app/data/uploads
+      - medikiosk_data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/api/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     depends_on:
       postgres:
         condition: service_healthy
@@ -102,10 +114,32 @@ services:
     networks:
       - medikiosk-net
 
+  ai4bharat-info:
+    image: alpine:3.20
+    container_name: medikiosk-ai4bharat-info
+    profiles:
+      - ai4bharat
+    restart: "no"
+    command:
+      - /bin/sh
+      - -c
+      - |
+        echo "================================================================"
+        echo "MediKiosk Optional AI4Bharat Local Adapter Profile"
+        echo "================================================================"
+        echo "To connect self-hosted AI4Bharat services, set in .env:"
+        echo "  MEDIKIOSK_MODE=ai4bharat_local"
+        echo "  INDICCONFORMER_ENDPOINT=http://host.docker.internal:8010/transcribe"
+        echo "  INDICTTS_ENDPOINT=http://host.docker.internal:8011/synthesize"
+        echo "  INDICTRANS2_ENDPOINT=http://host.docker.internal:8012/translate"
+        echo "  AIRAVATA_ENDPOINT=http://host.docker.internal:8013/generate"
+        echo "See AI4BHARAT_INTEGRATION.md for model cards, endpoints, and licensing."
+        echo "================================================================"
+
 volumes:
   medikiosk_pgdata:
     driver: local
-  medikiosk_uploads:
+  medikiosk_data:
     driver: local
 
 networks:

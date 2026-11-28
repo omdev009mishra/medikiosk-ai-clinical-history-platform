@@ -1,0 +1,197 @@
+[
+  {
+    "sentence_id": "1_greeting",
+    "title": "1. English Patient Greeting",
+    "text": "Hello and welcome to MediKiosk. I am here to help note down your health concerns before you see the doctor. Don't worry, we will take this step by step.",
+    "samples": [
+      {
+        "voice_key": "neerja_neural",
+        "voice_name": "en-IN-NeerjaNeural",
+        "voice_label": "Neerja (Warm Indian English Female - Proposed Default)",
+        "file": "sentence_1_greeting_neerja_neural.mp3",
+        "path": "/audio-samples/sentence_1_greeting_neerja_neural.mp3",
+        "size_bytes": 76176
+      },
+      {
+        "voice_key": "prabhat_neural",
+        "voice_name": "en-IN-PrabhatNeural",
+        "voice_label": "Prabhat (Professional Indian English Male - Proposed Alternative)",
+        "file": "sentence_1_greeting_prabhat_neural.mp3",
+        "path": "/audio-samples/sentence_1_greeting_prabhat_neural.mp3",
+        "size_bytes": 80064
+      },
+      {
+        "voice_key": "neerja_expressive",
+        "voice_name": "en-IN-NeerjaExpressiveNeural",
+        "voice_label": "Neerja Expressive (Expressive Indian English Female)",
+        "file": "sentence_1_greeting_neerja_expressive.mp3",
+        "path": "/audio-samples/sentence_1_greeting_neerja_expressive.mp3",
+        "size_bytes": 74304
+      },
+      {
+        "voice_key": "robotic_baseline",
+        "voice_name": "Browser SpeechSynthesis Baseline",
+        "voice_label": "Previous Robotic Voice (Browser SpeechSynthesis)",
+        "file": "sentence_1_greeting_robotic_baseline.wav",
+        "path": "/audio-samples/sentence_1_greeting_robotic_baseline.wav",
+        "size_bytes": 396144
+      }
+    ]
+  },
+  {
+    "sentence_id": "2_symptoms",
+    "title": "2. Current Symptoms Inquiry",
+    "text": "Could you please describe what discomfort or symptoms brought you to the hospital today, and how long you have been experiencing them?",
+    "samples": [
+      {
+        "voice_key": "neerja_neural",
+        "voice_name": "en-IN-NeerjaNeural",
+        "voice_label": "Neerja (Warm Indian English Female - Proposed Default)",
+        "file": "sentence_2_symptoms_neerja_neural.mp3",
+        "path": "/audio-samples/sentence_2_symptoms_neerja_neural.mp3",
+        "size_bytes": 51840
+      },
+      {
+        "voice_key": "prabhat_neural",
+        "voice_name": "en-IN-PrabhatNeural",
+        "voice_label": "Prabhat (Professional Indian English Male - Proposed Alternative)",
+        "file": "sentence_2_symptoms_prabhat_neural.mp3",
+        "path": "/audio-samples/sentence_2_symptoms_prabhat_neural.mp3",
+        "size_bytes": 54576
+      },
+      {
+        "voice_key": "neerja_expressive",
+        "voice_name": "en-IN-NeerjaExpressiveNeural",
+        "voice_label": "Neerja Expressive (Expressive Indian English Female)",
+        "file": "sentence_2_symptoms_neerja_expressive.mp3",
+        "path": "/audio-samples/sentence_2_symptoms_neerja_expressive.mp3",
+        "size_bytes": 50688
+      },
+      {
+        "voice_key": "robotic_baseline",
+        "voice_name": "Browser SpeechSynthesis Baseline",
+        "voice_label": "Previous Robotic Voice (Browser SpeechSynthesis)",
+        "file": "sentence_2_symptoms_robotic_baseline.wav",
+        "path": "/audio-samples/sentence_2_symptoms_robotic_baseline.wav",
+        "size_bytes": 309162
+      }
+    ]
+  },
+  {
+    "sentence_id": "3_medications",
+    "title": "3. Medication History (Indian Brand Names & Dosages)",
+    "text": "Are you currently taking any daily medicines, such as Paracetamol, Dolo 650, or blood pressure tablets like Amlodipine or Telma?",
+    "samples": [
+      {
+        "voice_key": "neerja_neural",
+        "voice_name": "en-IN-NeerjaNeural",
+        "voice_label": "Neerja (Warm Indian English Female - Proposed Default)",
+        "file": "sentence_3_medications_neerja_neural.mp3",
+        "path": "/audio-samples/sentence_3_medications_neerja_neural.mp3",
+        "size_bytes": 64800
+      },
+      {
+        "voice_key": "prabhat_neural",
+        "voice_name": "en-IN-PrabhatNeural",
+        "voice_label": "Prabhat (Professional Indian English Male - Proposed Alternative)",
+        "file": "sentence_3_medications_prabhat_neural.mp3",
+        "path": "/audio-samples/sentence_3_medications_prabhat_neural.mp3",
+        "size_bytes": 64944
+      },
+      {
+        "voice_key": "neerja_expressive",
+        "voice_name": "en-IN-NeerjaExpressiveNeural",
+        "voice_label": "Neerja Expressive (Expressive Indian English Female)",
+        "file": "sentence_3_medications_neerja_expressive.mp3",
+        "path": "/audio-samples/sentence_3_medications_neerja_expressive.mp3",
+        "size_bytes": 64224
+      },
+      {
+        "voice_key": "robotic_baseline",
+        "voice_name": "Browser SpeechSynthesis Baseline",
+        "voice_label": "Previous Robotic Voice (Browser SpeechSynthesis)",
+        "file": "sentence_3_medications_robotic_baseline.wav",
+        "path": "/audio-samples/sentence_3_medications_robotic_baseline.wav",
+        "size_bytes": 402786
+      }
+    ]
+  },
+  {
+    "sentence_id": "4_consent",
+    "title": "4. Explaining Patient Consent & Confidentiality",
+    "text": "Before we begin, please note that this interview helps organize your medical history for your treating doctor. Your details remain private and confidential. Do you consent to proceed?",
+    "samples": [
+      {
+        "voice_key": "neerja_neural",
+        "voice_name": "en-IN-NeerjaNeural",
+        "voice_label": "Neerja (Warm Indian English Female - Proposed Default)",
+        "file": "sentence_4_consent_neerja_neural.mp3",
+        "path": "/audio-samples/sentence_4_consent_neerja_neural.mp3",
+        "size_bytes": 84240
+      },
+      {
+        "voice_key": "prabhat_neural",
+        "voice_name": "en-IN-PrabhatNeural",
+        "voice_label": "Prabhat (Professional Indian English Male - Proposed Alternative)",
+        "file": "sentence_4_consent_prabhat_neural.mp3",
+        "path": "/audio-samples/sentence_4_consent_prabhat_neural.mp3",
+        "size_bytes": 89424
+      },
+      {
+        "voice_key": "neerja_expressive",
+        "voice_name": "en-IN-NeerjaExpressiveNeural",
+        "voice_label": "Neerja Expressive (Expressive Indian English Female)",
+        "file": "sentence_4_consent_neerja_expressive.mp3",
+        "path": "/audio-samples/sentence_4_consent_neerja_expressive.mp3",
+        "size_bytes": 82944
+      },
+      {
+        "voice_key": "robotic_baseline",
+        "voice_name": "Browser SpeechSynthesis Baseline",
+        "voice_label": "Previous Robotic Voice (Browser SpeechSynthesis)",
+        "file": "sentence_4_consent_robotic_baseline.wav",
+        "path": "/audio-samples/sentence_4_consent_robotic_baseline.wav",
+        "size_bytes": 459964
+      }
+    ]
+  },
+  {
+    "sentence_id": "5_followup",
+    "title": "5. Follow-Up Clinical Question (Chest Pain & Dyspnea)",
+    "text": "Thank you for sharing that. Does the pain or heaviness in your chest spread towards your left arm, shoulder, or neck, or do you also feel any breathlessness?",
+    "samples": [
+      {
+        "voice_key": "neerja_neural",
+        "voice_name": "en-IN-NeerjaNeural",
+        "voice_label": "Neerja (Warm Indian English Female - Proposed Default)",
+        "file": "sentence_5_followup_neerja_neural.mp3",
+        "path": "/audio-samples/sentence_5_followup_neerja_neural.mp3",
+        "size_bytes": 72288
+      },
+      {
+        "voice_key": "prabhat_neural",
+        "voice_name": "en-IN-PrabhatNeural",
+        "voice_label": "Prabhat (Professional Indian English Male - Proposed Alternative)",
+        "file": "sentence_5_followup_prabhat_neural.mp3",
+        "path": "/audio-samples/sentence_5_followup_prabhat_neural.mp3",
+        "size_bytes": 73872
+      },
+      {
+        "voice_key": "neerja_expressive",
+        "voice_name": "en-IN-NeerjaExpressiveNeural",
+        "voice_label": "Neerja Expressive (Expressive Indian English Female)",
+        "file": "sentence_5_followup_neerja_expressive.mp3",
+        "path": "/audio-samples/sentence_5_followup_neerja_expressive.mp3",
+        "size_bytes": 71568
+      },
+      {
+        "voice_key": "robotic_baseline",
+        "voice_name": "Browser SpeechSynthesis Baseline",
+        "voice_label": "Previous Robotic Voice (Browser SpeechSynthesis)",
+        "file": "sentence_5_followup_robotic_baseline.wav",
+        "path": "/audio-samples/sentence_5_followup_robotic_baseline.wav",
+        "size_bytes": 401984
+      }
+    ]
+  }
+]

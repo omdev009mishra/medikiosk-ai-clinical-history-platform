@@ -11,8 +11,18 @@ import {
 
 // Set VITE_API_BASE_URL to the backend origin when the frontend is hosted separately.
 // Leave it unset for the combined Express + Vite Docker deployment.
-const configuredApiOrigin = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
-const API_BASE = configuredApiOrigin ? `${configuredApiOrigin}/api` : '/api';
+function resolveApiBase(): string {
+  let origin = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (!origin) return '/api';
+  // In HTTPS contexts, ensure remote backend endpoints upgrade to https:// to prevent mixed-content blocking
+  if (typeof window !== 'undefined' && window.location.protocol === 'https:') {
+    if (origin.startsWith('http://') && !origin.includes('localhost') && !origin.includes('127.0.0.1')) {
+      origin = origin.replace(/^http:\/\//, 'https://');
+    }
+  }
+  return `${origin}/api`;
+}
+const API_BASE = resolveApiBase();
 
 let activeAuthToken: string | null = null;
 if (typeof window !== 'undefined' && window.sessionStorage) {
@@ -42,6 +52,69 @@ const apiFetch = (input: RequestInfo | URL, init: RequestInit = {}) => {
   }
   return fetch(input, { ...init, headers, credentials: 'include' });
 };
+
+export interface BharatStatusResponse {
+  success: boolean;
+  data?: {
+    bharatReady?: boolean;
+    supportedLanguages?: string[];
+    voiceModes?: string[];
+    [key: string]: any;
+  };
+  error?: { message: string; code?: string };
+  [key: string]: any;
+}
+
+export interface BharatDemoScenariosResponse {
+  success: boolean;
+  data?: Array<{
+    id: string;
+    title?: string;
+    language?: string;
+    [key: string]: any;
+  }>;
+  error?: { message: string; code?: string };
+  [key: string]: any;
+}
+
+export interface VoiceConsentResponse {
+  success: boolean;
+  data?: {
+    encounter?: ClinicalEncounter;
+    consentStatus?: string;
+    transcript?: string;
+    language?: string;
+    [key: string]: any;
+  };
+  error?: { message: string; code?: string };
+  [key: string]: any;
+}
+
+export interface InterviewConfirmPayload {
+  action: 'confirm' | 'correct' | 'repeat';
+  field?: string;
+  value?: string;
+  transcript?: string;
+  language?: string;
+}
+
+export interface InterviewConfirmResponse {
+  success: boolean;
+  data?: {
+    action?: 'confirm' | 'correct' | 'repeat';
+    encounter?: ClinicalEncounter;
+    [key: string]: any;
+  };
+  error?: { message: string; code?: string };
+  [key: string]: any;
+}
+
+export interface EncounterExportJsonResponse {
+  success: boolean;
+  data?: Record<string, any>;
+  error?: { message: string; code?: string };
+  [key: string]: any;
+}
 
 export const api = {
   // Auth
@@ -517,6 +590,47 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
     });
+    return res.json();
+  },
+
+  // Build for Bharat Endpoints
+  async getBharatStatus(): Promise<BharatStatusResponse> {
+    const res = await apiFetch(`${API_BASE}/bharat/status`);
+    return res.json();
+  },
+
+  async getBharatDemoScenarios(): Promise<BharatDemoScenariosResponse> {
+    const res = await apiFetch(`${API_BASE}/bharat/demo/scenarios`);
+    return res.json();
+  },
+
+  async submitVoiceConsent(
+    encounterId: string,
+    transcript: string,
+    language?: string
+  ): Promise<VoiceConsentResponse> {
+    const res = await apiFetch(`${API_BASE}/encounters/${encodeURIComponent(encounterId)}/consent/voice`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ transcript, ...(language !== undefined ? { language } : {}) }),
+    });
+    return res.json();
+  },
+
+  async confirmOrCorrectInterview(
+    encounterId: string,
+    payload: InterviewConfirmPayload
+  ): Promise<InterviewConfirmResponse> {
+    const res = await apiFetch(`${API_BASE}/encounters/${encodeURIComponent(encounterId)}/interview/confirm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return res.json();
+  },
+
+  async exportEncounterJson(encounterId: string): Promise<EncounterExportJsonResponse> {
+    const res = await apiFetch(`${API_BASE}/encounters/${encodeURIComponent(encounterId)}/export-json`);
     return res.json();
   },
 };

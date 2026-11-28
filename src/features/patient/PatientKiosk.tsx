@@ -199,6 +199,7 @@ export const PatientKiosk: React.FC<PatientKioskProps> = ({ onOpenDoctorAuth, mo
             <ConsentStep
               language={language}
               patientName={patient.name}
+              encounterId={encounter?.id}
               onConsentGranted={handleConsentGranted}
             />
           ) : (
