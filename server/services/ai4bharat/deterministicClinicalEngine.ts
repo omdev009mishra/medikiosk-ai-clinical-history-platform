@@ -551,7 +551,7 @@ function extractCharacter(text: string, lastAskedField?: string): string | undef
   return undefined;
 }
 
-function extractSeverity(text: string): string | undefined {
+function extractSeverity(text: string, lastAskedField?: string): string | undefined {
   const lowered = text.toLowerCase();
   const scaleMatch = lowered.match(/\b(10|[1-9])\s*(?:\/|out of)\s*10\b/);
   if (scaleMatch) {
@@ -569,19 +569,87 @@ function extractSeverity(text: string): string | undefined {
   if (/(\bmild\b|\bslight\b|\bminor\b|\bhalka\b|\bthoda\b|हल्का|थोड़ा|कम)/iu.test(text)) {
     return 'mild';
   }
+  if (lastAskedField === 'severity') {
+    const singleNum = lowered.match(/\b([0-9]|10)\b/);
+    if (singleNum) {
+      const num = Number(singleNum[1]);
+      return num >= 7 ? 'severe' : num >= 4 ? 'moderate' : 'mild';
+    }
+    if (/^(\s*(yes|haan|ha|a lot|quite|bahut)\b)/iu.test(text)) return 'moderate';
+    if (/^(\s*(no|nahi|not much|thoda)\b)/iu.test(text)) return 'mild';
+    if (/(\b(not\s*sure|don'?t\s*know|pata\s*nahi|skip|unsure)\b|(पता\s*नहीं|मालूम\s*नहीं|छोड़ें))/iu.test(text)) {
+      return 'unspecified';
+    }
+    if (!isNoiseOrEmpty(text)) {
+      return text.trim();
+    }
+  }
   return undefined;
 }
 
-function extractProgression(text: string): string | undefined {
-  if (/(\bworsening\b|\bgetting\s*worse\b|\bincreasing\b|\bbadh\s*raha\b|बढ़\s*रहा|बढ़ता|ज्यादा\s*हो\s*रहा|तेज\s*हो\s*रहा)/iu.test(text)) {
+function extractProgression(text: string, lastAskedField?: string): string | undefined {
+  const raw = (text || '').trim();
+  if (!raw) return undefined;
+
+  // 1. Worsening patterns
+  if (
+    /(\b(worse|worsening|getting\s*worse|worsened|increasing|aggravating|more\s*pain|hurts?\s*more|badh\s*raha|jyada\s*ho\s*raha|tej\s*ho\s*raha|worse\s*over\s*time)\b|(बढ़\s*रहा|बढ़ता|ज्यादा\s*हो\s*रहा|तेज\s*हो\s*रहा|और\s*दर्द|दर्द\s*बढ़|ज्यादा\s*तकलीफ))/iu.test(
+      raw
+    )
+  ) {
     return 'worsening';
   }
-  if (/(\bimproving\b|\bgetting\s*better\b|\breducing\b|\bkam\s*ho\s*raha\b|कम\s*हो\s*रहा|सुधार|बेहतर)/iu.test(text)) {
+
+  // 2. Improving patterns
+  if (
+    /(\b(better|getting\s*better|improving|improved|reducing|reduced|relieved|subsiding|less\s*pain|aaram|kam\s*ho\s*raha|thoda\s*kam|sudhar|relief)\b|(कम\s*हो\s*रहा|सुधार|बेहतर|आराम|राहत|दर्द\s*कम))/iu.test(
+      raw
+    )
+  ) {
     return 'improving';
   }
-  if (/(\bsame\b|\bunchanged\b|\bconstant\b|\bsteady\b|\bintermittent\b|\bek\s*jaisa\b|वैसा\s*ही|एक\s*जैसा|लगातार|आता\s*जाता)/iu.test(text)) {
+
+  // 3. Unchanged / Same / Constant patterns
+  if (
+    /(\b(same|staying\s*the\s*same|about\s*the\s*same|unchanged|constant|steady|no\s*change|neither|ek\s*jaisa|waisa\s*hi|equal|neither\s*better\s*nor\s*worse)\b|(वैसा\s*ही|एक\s*जैसा|लगातार|कोई\s*बदलाव\s*नहीं|समान))/iu.test(
+      raw
+    )
+  ) {
     return 'unchanged';
   }
+
+  // 4. Intermittent / Variable patterns
+  if (
+    /(\b(sometimes|comes\s*and\s*goes|on\s*and\s*off|occasionally|intermittent|fluctuating|kabhi\s*kabhi|aata\s*jaata)\b|(कभी[- ]?कभी|आता[- ]?जाता))/iu.test(
+      raw
+    )
+  ) {
+    return 'intermittent';
+  }
+
+  // 5. Context-aware progression answers (when progression was the last asked field)
+  if (lastAskedField === 'progression') {
+    if (/^(\s*(yes|yeah|yep|haan|ha|han|ji|ji haan|हाँ|हां)\b)/iu.test(raw)) {
+      return 'fluctuating';
+    }
+    if (/^(\s*(no|nope|nahi|nahin|not really|नहीं)\b)/iu.test(raw)) {
+      return 'unchanged';
+    }
+    if (
+      /(\b(not\s*sure|don'?t\s*know|pata\s*nahi|can'?t\s*say|hard\s*to\s*say|unsure|idk)\b|(पता\s*नहीं|मालूम\s*नहीं|कह\s*नहीं\s*सकते))/iu.test(
+        raw
+      )
+    ) {
+      return 'unspecified';
+    }
+    if (/(\b(skip|pass|leave\s*it|next)\b|(छोड़ें|आगे\s*बढ़ें|स्किप))/iu.test(raw)) {
+      return 'skipped';
+    }
+    if (!isNoiseOrEmpty(raw)) {
+      return raw;
+    }
+  }
+
   return undefined;
 }
 
@@ -956,26 +1024,58 @@ function buildClarificationResponse(params: {
   questionNumber: number;
   prevState: Record<string, any>;
   reason: string;
+  field?: string;
 }): GeminiResponse {
   const { lang, styleInfo, questionNumber, prevState, reason } = params;
-  const options = !prevState.chiefComplaint
-    ? pickText(lang, {
-        hi: ['बुखार (Fever)', 'सिरदर्द (Headache)', 'खांसी (Cough)', 'पेट में दर्द (Stomach pain)'],
-        hinglish: ['Bukhar (Fever)', 'Sir dard (Headache)', 'Khansi (Cough)', 'Pet dard (Stomach pain)'],
-        en: ['Fever', 'Headache', 'Cough', 'Stomach pain'],
-      })
-    : [];
+  const field = params.field || prevState._lastAskedField;
+  let options: string[] = [];
+
+  if (field === 'progression') {
+    options = pickText(lang, {
+      hi: ['बढ़ रहा है (Worsening)', 'कम हो रहा है (Improving)', 'वैसा ही है (Same)', 'कभी-कभी (Sometimes)', 'पता नहीं (Not sure)'],
+      hinglish: ['Badh raha hai', 'Kam ho raha hai', 'Ek jaisa hai', 'Kabhi kabhi', 'Pata nahi'],
+      en: ['Getting worse', 'Getting better', 'Staying the same', 'Sometimes', 'Not sure / Skip'],
+    });
+  } else if (field === 'severity') {
+    options = pickText(lang, {
+      hi: ['हल्का (Mild)', 'मध्यम (Moderate)', 'तेज (Severe)', 'पता नहीं (Not sure)'],
+      hinglish: ['Halka (Mild)', 'Medium (Moderate)', 'Bahut tej (Severe)', 'Pata nahi'],
+      en: ['Mild', 'Moderate', 'Severe', 'Not sure / Skip'],
+    });
+  } else if (field === 'character') {
+    options = pickText(lang, {
+      hi: ['तेज चुभन (Sharp)', 'हल्का/भारीपन (Dull)', 'जलन (Burning)', 'धड़कने जैसा (Throbbing)', 'पता नहीं (Not sure)'],
+      hinglish: ['Sharp', 'Dull / heavy', 'Burning (Jalan)', 'Throbbing', 'Pata nahi'],
+      en: ['Sharp', 'Dull / aching', 'Burning', 'Throbbing', 'Not sure / Skip'],
+    });
+  } else if (field === 'onset' || field === 'duration') {
+    options = pickText(lang, {
+      hi: ['आज सुबह से (Today)', 'कल से (Yesterday)', '2-3 दिन से (2-3 days)', 'एक हफ्ते से अधिक (1+ week)', 'पता नहीं (Not sure)'],
+      hinglish: ['Aaj subah se', 'Kal se', '2-3 din se', '1 week se zyada', 'Pata nahi'],
+      en: ['Since today', 'Since yesterday', '2-3 days ago', 'More than a week', 'Not sure / Skip'],
+    });
+  } else if (!prevState.chiefComplaint) {
+    options = pickText(lang, {
+      hi: ['बुखार (Fever)', 'सिरदर्द (Headache)', 'खांसी (Cough)', 'पेट में दर्द (Stomach pain)'],
+      hinglish: ['Bukhar (Fever)', 'Sir dard (Headache)', 'Khansi (Cough)', 'Pet dard (Stomach pain)'],
+      en: ['Fever', 'Headache', 'Cough', 'Stomach pain'],
+    });
+  }
+
+  const counts = { ...(prevState._clarificationCounts || {}) };
+  const currentCount = (counts[field || 'general'] || 0) + 1;
+  counts[field || 'general'] = currentCount;
 
   return {
     status: 'continue',
     language: lang,
     detectedLanguage: styleInfo.detectedLanguage,
     inputStyle: styleInfo.inputStyle,
-    questionNumber: questionNumber || 1,
+    questionNumber: (questionNumber || 1) + 1,
     assistantMessage: pickText(lang, {
-      hi: 'माफ़ कीजिए, मैं आपकी बात ठीक से समझ नहीं पाया। कृपया अपनी स्वास्थ्य समस्या या जवाब साफ शब्दों में दोहराएं।',
-      hinglish: 'Maaf kijiye, main aapki baat clearly samajh nahi paaya. Please apni health problem ya answer thoda clearly repeat kijiye.',
-      en: 'I am sorry, I could not understand that clearly. Could you please repeat your symptom or answer in a few clear words?',
+      hi: 'माफ़ कीजिए, मैं आपकी बात ठीक से समझ नहीं पाया। क्या आप इनमें से कोई विकल्प चुन सकते हैं या दोबारा बता सकते हैं?',
+      hinglish: 'Maaf kijiye, main aapki baat clearly samajh nahi paaya. Kya aap inme se select kar sakte hain ya dobara clearly bata sakte hain?',
+      en: 'I am sorry, I did not catch that clearly. Could you please select one of the options below or repeat in a few words?',
     }),
     options,
     riskLevel: 'normal',
@@ -985,6 +1085,8 @@ function buildClarificationResponse(params: {
     structuredHistory: {
       ...prevState,
       _needsClarification: true,
+      _lastAskedField: field || prevState._lastAskedField,
+      _clarificationCounts: counts,
     },
   };
 }
@@ -1158,18 +1260,20 @@ export function processDeterministicTurn(params: {
 
   // Extract entities from current patient utterance
   const newSymptoms = extractSymptoms(answer);
-  const { onset, duration } = extractOnsetAndDuration(answer);
-  const location = extractLocation(answer, lastAskedField);
-  const character = extractCharacter(answer, lastAskedField);
-  const severity = extractSeverity(answer);
-  const progression = extractProgression(answer);
+  const { onset: initOnset, duration: initDuration } = extractOnsetAndDuration(answer);
+  let onset = initOnset;
+  let duration = initDuration;
+  let location = extractLocation(answer, lastAskedField);
+  let character = extractCharacter(answer, lastAskedField);
+  let severity = extractSeverity(answer, lastAskedField);
+  let progression = extractProgression(answer, lastAskedField);
   const pmhResult = extractPastMedicalHistory(answer, lastAskedField);
   const medications = extractMedications(answer, lastAskedField);
   const allergyResult = extractAllergies(answer, lastAskedField);
 
   const isNegativeAssociated =
     lastAskedField === 'associatedSymptoms' &&
-    /(no\s*other|none|nothing\s*else|\bno\b|\bnahi\b|कोई\s*और\s*नहीं|और\s*कोई\s*लक्षण\s*नहीं|और\s*कुछ\s*नहीं|नहीं)/iu.test(
+    /(no\s*other|none|nothing\s*else|\bno\b|\bnahi\b|कोई\s*और\s*नहीं|और\s*कोई\s*लक्षण\s*नहीं|और\s*कुछ\s*नहीं|नहीं|skip|not sure|don't know|पता नहीं)/iu.test(
       answer
     );
 
@@ -1187,21 +1291,58 @@ export function processDeterministicTurn(params: {
       isNegativeAssociated
   );
 
+  const isSkipOrUnsure =
+    isUncertainFillerPhrase(answer) ||
+    /^(\s*(skip|pass|next|छोड़ें|आगे बढ़ें|स्किप)\b)/iu.test(answer);
+
   // Uncertain / unintelligible input safety check
   const expectingSymptom = !prevState.chiefComplaint || lastAskedField === 'chiefComplaint';
-  if (
-    !extractedAnything &&
-    (isUncertainFillerPhrase(answer) ||
-      (expectingSymptom && !hasRecognizableClinicalIntent(answer)) ||
-      /^[^a-zA-Z\u0900-\u097F]+$/u.test(answer))
-  ) {
-    return buildClarificationResponse({
-      lang,
-      styleInfo,
-      questionNumber: params.questionNumber,
-      prevState,
-      reason: 'Uncertain or unintelligible utterance without recognizable clinical intent',
-    });
+  
+  if (!extractedAnything) {
+    if (isSkipOrUnsure && lastAskedField && lastAskedField !== 'chiefComplaint') {
+      // Patient cannot answer or asks to skip this specific question: allow skip and advance gracefully
+      if (lastAskedField === 'severity') {
+        severity = 'unspecified';
+      } else if (lastAskedField === 'character') {
+        character = 'unspecified';
+      } else if (lastAskedField === 'progression') {
+        progression = 'unspecified';
+      } else if (lastAskedField === 'location') {
+        location = 'unspecified';
+      } else if (lastAskedField === 'onset' || lastAskedField === 'duration') {
+        onset = 'unspecified';
+        duration = 'unspecified';
+      }
+    } else {
+      const fieldKey = lastAskedField || 'general';
+      const prevClarifications = prevState._clarificationCounts?.[fieldKey] || 0;
+
+      if (prevClarifications >= 1 && lastAskedField && lastAskedField !== 'chiefComplaint') {
+        // Already clarified once: do not trap patient in an endless clarification loop, advance gracefully
+        if (lastAskedField === 'severity') severity = 'unspecified';
+        else if (lastAskedField === 'character') character = 'unspecified';
+        else if (lastAskedField === 'progression') progression = 'unspecified';
+        else if (lastAskedField === 'location') location = 'unspecified';
+        else if (lastAskedField === 'onset' || lastAskedField === 'duration') {
+          onset = 'unspecified';
+          duration = 'unspecified';
+        }
+      } else if (
+        (lastAskedField && lastAskedField !== 'chiefComplaint') ||
+        isUncertainFillerPhrase(answer) ||
+        (expectingSymptom && !hasRecognizableClinicalIntent(answer)) ||
+        /^[^a-zA-Z\u0900-\u097F]+$/u.test(answer)
+      ) {
+        return buildClarificationResponse({
+          lang,
+          styleInfo,
+          questionNumber: params.questionNumber,
+          prevState,
+          field: lastAskedField || 'general',
+          reason: lastAskedField ? `Clarification needed for ${lastAskedField}` : 'Uncertain or unintelligible utterance without recognizable clinical intent',
+        });
+      }
+    }
   }
 
   const existingSymptoms: string[] = Array.isArray(prevState.symptoms) ? [...prevState.symptoms] : [];
@@ -1275,6 +1416,38 @@ export function processDeterministicTurn(params: {
   if (character) updatedHistory.character = character;
   if (severity) updatedHistory.severity = severity;
   if (progression) updatedHistory.progression = progression;
+
+  if (lastAskedField === 'progression' || updatedHistory.progression) {
+    updatedHistory._progressionChecked = true;
+  }
+  if (lastAskedField === 'severity' || updatedHistory.severity) {
+    updatedHistory._severityChecked = true;
+  }
+  if (lastAskedField === 'character' || updatedHistory.character) {
+    updatedHistory._characterChecked = true;
+  }
+  if (lastAskedField === 'location' || updatedHistory.location) {
+    updatedHistory._locationChecked = true;
+  }
+  if (lastAskedField === 'onset' || lastAskedField === 'duration' || updatedHistory.onset || updatedHistory.duration) {
+    updatedHistory._onsetChecked = true;
+    updatedHistory._durationChecked = true;
+  }
+
+  const completedStages = new Set<string>(
+    Array.isArray(updatedHistory.completedStages) ? updatedHistory.completedStages : []
+  );
+  if (updatedHistory.chiefComplaint) completedStages.add('chiefComplaint');
+  if (updatedHistory.onset || updatedHistory.duration || updatedHistory._onsetChecked) completedStages.add('onset');
+  if (updatedHistory.location || updatedHistory._locationChecked) completedStages.add('location');
+  if (updatedHistory.character || updatedHistory._characterChecked) completedStages.add('character');
+  if (updatedHistory.severity || updatedHistory._severityChecked) completedStages.add('severity');
+  if (updatedHistory.progression || updatedHistory._progressionChecked) completedStages.add('progression');
+  if (updatedHistory._associatedSymptomsChecked) completedStages.add('associatedSymptoms');
+  if (updatedHistory._medicationsChecked) completedStages.add('medications');
+  if (updatedHistory._pastHistoryChecked) completedStages.add('pastMedicalHistory');
+  if (updatedHistory._allergiesChecked) completedStages.add('allergies');
+  updatedHistory.completedStages = Array.from(completedStages);
 
   if (medications) {
     updatedHistory.medications = medications;
@@ -1383,6 +1556,38 @@ export function processDeterministicTurn(params: {
     };
   }
 
+  // Maximum question limit safety check: prevents any infinite conversation
+  if (params.questionNumber >= 12 || nextQuestionNumber >= 12) {
+    const confirmationSummary = generateConfirmationSummary(updatedHistory, lang);
+    updatedHistory.confirmationSummary = confirmationSummary;
+    updatedHistory.awaitingConfirmation = true;
+    updatedHistory.confirmedByPatient = false;
+    updatedHistory._lastAskedField = 'confirmation';
+
+    return {
+      status: 'continue',
+      language: lang,
+      detectedLanguage: styleInfo.detectedLanguage,
+      inputStyle: styleInfo.inputStyle,
+      questionNumber: nextQuestionNumber,
+      assistantMessage: pickText(lang, {
+        hi: `आपने बताया कि आपको ${confirmationSummary}। क्या यह जानकारी सही है?`,
+        hinglish: `Aapne bataya ki ${confirmationSummary}. Kya yeh saari details sahi hain?`,
+        en: `You mentioned that you have had ${confirmationSummary}. Is that correct?`,
+      }),
+      options: pickText(lang, {
+        hi: ['Confirm (सही है)', 'Correct (बदलें)', 'Repeat (दोहराएं)'],
+        hinglish: ['Confirm (Sahi hai)', 'Correct (Badlein)', 'Repeat (Dohrayein)'],
+        en: ['Confirm', 'Correct', 'Repeat'],
+      }),
+      riskLevel: 'normal',
+      urgentReason: '',
+      reasonForQuestion: 'Maximum interview questions safety threshold reached',
+      extractedFromLastAnswer,
+      structuredHistory: updatedHistory,
+    };
+  }
+
   if (!updatedHistory.onset && !updatedHistory.duration) {
     updatedHistory._lastAskedField = 'onset';
     return {
@@ -1409,7 +1614,7 @@ export function processDeterministicTurn(params: {
     };
   }
 
-  if (needsLocation(updatedHistory) && !updatedHistory.location) {
+  if (needsLocation(updatedHistory) && !updatedHistory.location && !updatedHistory._locationChecked && !completedStages.has('location')) {
     updatedHistory._lastAskedField = 'location';
     return {
       status: 'continue',
@@ -1435,7 +1640,7 @@ export function processDeterministicTurn(params: {
     };
   }
 
-  if (needsCharacter(updatedHistory) && !updatedHistory.character) {
+  if (needsCharacter(updatedHistory) && !updatedHistory.character && !updatedHistory._characterChecked && !completedStages.has('character')) {
     updatedHistory._lastAskedField = 'character';
     const isCoughOnly =
       existingSymptoms.includes('cough') &&
@@ -1462,14 +1667,14 @@ export function processDeterministicTurn(params: {
           }),
       options: isCoughOnly
         ? pickText(lang, {
-            hi: ['सूखी खांसी (Dry)', 'बलगम वाली खांसी (With phlegm)'],
-            hinglish: ['Sookhi khansi (Dry)', 'Balgam wali khansi (With phlegm)'],
-            en: ['Dry cough', 'Wet cough with phlegm'],
+            hi: ['सूखी खांसी (Dry)', 'बलगम वाली खांसी (With phlegm)', 'पता नहीं (Not sure)'],
+            hinglish: ['Sookhi khansi (Dry)', 'Balgam wali khansi (With phlegm)', 'Pata nahi'],
+            en: ['Dry cough', 'Wet cough with phlegm', 'Not sure / Skip'],
           })
         : pickText(lang, {
-            hi: ['तेज चुभन (Sharp)', 'हल्का/भारीपन (Dull)', 'जलन (Burning)', 'धड़कने जैसा (Throbbing)'],
-            hinglish: ['Sharp', 'Dull / heavy', 'Burning (Jalan)', 'Throbbing'],
-            en: ['Sharp', 'Dull / aching', 'Burning', 'Throbbing'],
+            hi: ['तेज चुभन (Sharp)', 'हल्का/भारीपन (Dull)', 'जलन (Burning)', 'धड़कने जैसा (Throbbing)', 'पता नहीं / अन्य'],
+            hinglish: ['Sharp', 'Dull / heavy', 'Burning (Jalan)', 'Throbbing', 'Other / Pata nahi'],
+            en: ['Sharp', 'Dull / aching', 'Burning', 'Throbbing', 'Other / Skip'],
           }),
       riskLevel: 'normal',
       urgentReason: '',
@@ -1479,7 +1684,7 @@ export function processDeterministicTurn(params: {
     };
   }
 
-  if (!updatedHistory.severity) {
+  if (!updatedHistory.severity && !updatedHistory._severityChecked && !completedStages.has('severity')) {
     updatedHistory._lastAskedField = 'severity';
     return {
       status: 'continue',
@@ -1493,9 +1698,9 @@ export function processDeterministicTurn(params: {
         en: 'How severe is this right now—mild, moderate, or severe?',
       }),
       options: pickText(lang, {
-        hi: ['हल्का (Mild)', 'मध्यम (Moderate)', 'तेज (Severe)'],
-        hinglish: ['Halka (Mild)', 'Medium (Moderate)', 'Bahut tej (Severe)'],
-        en: ['Mild', 'Moderate', 'Severe'],
+        hi: ['हल्का (Mild)', 'मध्यम (Moderate)', 'तेज (Severe)', 'पता नहीं (Not sure)'],
+        hinglish: ['Halka (Mild)', 'Medium (Moderate)', 'Bahut tej (Severe)', 'Pata nahi'],
+        en: ['Mild', 'Moderate', 'Severe', 'Not sure / Skip'],
       }),
       riskLevel: 'normal',
       urgentReason: '',
@@ -1505,7 +1710,7 @@ export function processDeterministicTurn(params: {
     };
   }
 
-  if (!updatedHistory.progression) {
+  if (!updatedHistory.progression && !updatedHistory._progressionChecked && !completedStages.has('progression')) {
     updatedHistory._lastAskedField = 'progression';
     return {
       status: 'continue',
@@ -1519,9 +1724,9 @@ export function processDeterministicTurn(params: {
         en: 'Over time, is it getting better, getting worse, or staying about the same?',
       }),
       options: pickText(lang, {
-        hi: ['बढ़ रहा है (Worsening)', 'कम हो रहा है (Improving)', 'वैसा ही है (Same)'],
-        hinglish: ['Badh raha hai (Worsening)', 'Kam ho raha hai (Improving)', 'Ek jaisa hai (Same)'],
-        en: ['Getting worse', 'Getting better', 'Staying the same'],
+        hi: ['बढ़ रहा है (Worsening)', 'कम हो रहा है (Improving)', 'वैसा ही है (Same)', 'कभी-कभी (Sometimes)', 'पता नहीं (Not sure)'],
+        hinglish: ['Badh raha hai (Worsening)', 'Kam ho raha hai (Improving)', 'Ek jaisa hai (Same)', 'Kabhi kabhi (Sometimes)', 'Pata nahi (Not sure)'],
+        en: ['Getting worse', 'Getting better', 'Staying the same', 'Sometimes (Fluctuating)', 'Not sure / Skip'],
       }),
       riskLevel: 'normal',
       urgentReason: '',
@@ -1531,7 +1736,7 @@ export function processDeterministicTurn(params: {
     };
   }
 
-  if (!updatedHistory._associatedSymptomsChecked) {
+  if (!updatedHistory._associatedSymptomsChecked && !completedStages.has('associatedSymptoms')) {
     updatedHistory._lastAskedField = 'associatedSymptoms';
     return {
       status: 'continue',
@@ -1559,6 +1764,7 @@ export function processDeterministicTurn(params: {
 
   if (
     !updatedHistory._medicationsChecked &&
+    !completedStages.has('medications') &&
     (!Array.isArray(updatedHistory.medications) || updatedHistory.medications.length === 0)
   ) {
     updatedHistory._lastAskedField = 'medications';
@@ -1586,12 +1792,16 @@ export function processDeterministicTurn(params: {
     };
   }
 
-  // If in demo mode or standard 5-question clinical intake flow, enter confirmation after medications
-  const is5QuestionFlowComplete = updatedHistory._medicationsChecked || Boolean(updatedHistory.medications);
+  // If in demo mode or standard 5-question clinical intake flow, or if question limit is reached, enter confirmation
+  const is5QuestionFlowComplete =
+    (updatedHistory._medicationsChecked || Boolean(updatedHistory.medications)) ||
+    nextQuestionNumber >= 12 ||
+    params.questionNumber >= 12;
 
   if (!is5QuestionFlowComplete) {
     if (
       !updatedHistory._pastHistoryChecked &&
+      !completedStages.has('pastMedicalHistory') &&
       (!Array.isArray(updatedHistory.pastMedicalHistory) || updatedHistory.pastMedicalHistory.length === 0)
     ) {
       updatedHistory._lastAskedField = 'pastMedicalHistory';
@@ -1621,6 +1831,7 @@ export function processDeterministicTurn(params: {
 
     if (
       !updatedHistory._allergiesChecked &&
+      !completedStages.has('allergies') &&
       (!Array.isArray(updatedHistory.allergies) || updatedHistory.allergies.length === 0)
     ) {
       updatedHistory._lastAskedField = 'allergies';

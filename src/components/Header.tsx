@@ -59,37 +59,37 @@ export const Header: React.FC<HeaderProps> = ({
   // =========================================================================
   if (currentView === 'PATIENT') {
     return (
-      <header className="bg-white/95 backdrop-blur-md border-b border-slate-200/80 sticky top-0 z-40 transition-all">
+      <header className="bg-[#FAF9F6]/95 backdrop-blur-md border-b border-[#E8E7E0] sticky top-0 z-40 transition-all">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-18 flex items-center justify-between">
           {/* Brand & Hospital Affiliation */}
           <div className="flex items-center gap-3.5">
-            <div className="w-11 h-11 rounded-2xl bg-gradient-to-tr from-teal-700 via-teal-600 to-emerald-600 flex items-center justify-center text-white shadow-md shadow-teal-700/15">
+            <div className="w-11 h-11 rounded-2xl bg-gradient-to-tr from-[#5B7558] to-[#8BA888] flex items-center justify-center text-white shadow-md shadow-[#5B7558]/15">
               <HeartPulse className="w-6 h-6 stroke-[2.2]" />
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <span className="text-xl font-extrabold tracking-tight text-slate-900">
+                <span className="text-xl font-extrabold tracking-tight text-[#1F2922]">
                   MediKiosk
                 </span>
-                <span className="hidden sm:inline-flex items-center text-[11px] font-semibold bg-teal-50 text-teal-700 border border-teal-200/70 px-2 py-0.5 rounded-full">
+                <span className="hidden sm:inline-flex items-center text-[11px] font-semibold bg-[#F0F4EF] text-[#5B7558] border border-[#E8E7E0] px-2.5 py-0.5 rounded-full">
                   AI Clinical Intake
                 </span>
               </div>
-              <p className="text-xs text-slate-500 font-medium">
+              <p className="text-xs text-[#8E9790] font-medium">
                 National Health Authority &bull; ABDM Enabled
               </p>
             </div>
           </div>
 
           {/* Center Subtle Ayush / General Mode Switcher (Quiet pills) */}
-          <div className="hidden md:flex items-center bg-slate-100/90 p-1 rounded-xl border border-slate-200/80 text-xs">
+          <div className="hidden md:flex items-center bg-[#F0F4EF] p-1 rounded-xl border border-[#E8E7E0] text-xs">
             <button
               type="button"
               onClick={() => onModeChange('GENERAL')}
               className={`px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer ${
                 mode === 'GENERAL'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-500 hover:text-slate-800'
+                  ? 'bg-white text-[#1F2922] shadow-xs'
+                  : 'text-[#5B635E] hover:text-[#1F2922]'
               }`}
             >
               General OPD
@@ -99,8 +99,8 @@ export const Header: React.FC<HeaderProps> = ({
               onClick={() => onModeChange('AYUSH')}
               className={`px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer ${
                 mode === 'AYUSH'
-                  ? 'bg-emerald-700 text-white shadow-xs'
-                  : 'text-slate-500 hover:text-slate-800'
+                  ? 'bg-[#5B7558] text-white shadow-xs'
+                  : 'text-[#5B635E] hover:text-[#1F2922]'
               }`}
             >
               AYUSH (दशविध परीक्षा)
@@ -109,8 +109,8 @@ export const Header: React.FC<HeaderProps> = ({
 
           {/* Right Header: Help, Emergency Support & Discreet Staff Access */}
           <div className="flex items-center gap-2 sm:gap-3">
-            <div className="hidden sm:flex items-center gap-1.5 text-xs text-slate-600 bg-slate-50 border border-slate-200/80 px-3 py-1.5 rounded-xl font-medium">
-              <PhoneCall className="w-3.5 h-3.5 text-teal-600" />
+            <div className="hidden sm:flex items-center gap-1.5 text-xs text-[#5B635E] bg-white border border-[#E8E7E0] px-3 py-1.5 rounded-xl font-medium shadow-2xs">
+              <PhoneCall className="w-3.5 h-3.5 text-[#8BA888]" />
               <span>OPD Helpline: <strong>1075</strong></span>
             </div>
 
@@ -120,7 +120,7 @@ export const Header: React.FC<HeaderProps> = ({
                 type="button"
                 onClick={() => setShowStaffMenu(!showStaffMenu)}
                 title="Hospital Staff Entry (PIN required)"
-                className="w-9 h-9 flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer"
+                className="w-9 h-9 flex items-center justify-center text-[#8E9790] hover:text-[#1F2922] hover:bg-[#F0F4EF] rounded-xl transition-colors cursor-pointer"
               >
                 <Lock className="w-4 h-4" />
               </button>

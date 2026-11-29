@@ -101,16 +101,16 @@ export const PatientKiosk: React.FC<PatientKioskProps> = ({ onOpenDoctorAuth, mo
   const currentStepObj = steps.find((s) => s.num === currentStep) || steps[0];
 
   return (
-    <div className="min-h-[calc(100vh-72px)] bg-slate-50/70 flex flex-col justify-between">
+    <div className="min-h-[calc(100vh-72px)] bg-[#FAF9F6] flex flex-col justify-between">
       {/* Minimal Progressive Stepper (Calm, Non-Technical) */}
-      <div className="bg-white/90 backdrop-blur-sm border-b border-slate-200/80 py-3.5 px-4 sticky top-18 z-30">
+      <div className="bg-white/95 backdrop-blur-sm border-b border-[#E8E7E0] py-3.5 px-4 sticky top-18 z-30">
         <div className="max-w-3xl mx-auto flex items-center justify-between gap-4">
           {/* Back Step Button */}
           {currentStep > 1 ? (
             <button
               type="button"
               onClick={() => setCurrentStep(currentStep - 1)}
-              className="p-2 text-slate-500 hover:text-slate-900 rounded-xl hover:bg-slate-100 transition-colors flex items-center gap-1.5 text-xs font-semibold cursor-pointer"
+              className="p-2 text-[#5B635E] hover:text-[#1F2922] rounded-xl hover:bg-[#F0F4EF] transition-colors flex items-center gap-1.5 text-xs font-semibold cursor-pointer"
             >
               <ArrowLeft className="w-4 h-4" />
               <span className="hidden sm:inline">{isHindi ? 'वापस जाएं' : 'Back'}</span>
@@ -122,19 +122,19 @@ export const PatientKiosk: React.FC<PatientKioskProps> = ({ onOpenDoctorAuth, mo
           {/* Minimalist Progress Indicator: "Step X of 6" + Clean Track */}
           <div className="flex flex-col items-center gap-2 flex-1 max-w-md">
             <div className="flex items-center justify-between w-full text-xs">
-              <span className="font-bold text-slate-900 flex items-center gap-1.5">
-                <span className="text-teal-700">
+              <span className="font-bold text-[#1F2922] flex items-center gap-1.5">
+                <span className="text-[#5B7558]">
                   {isHindi ? `चरण ${currentStep}` : `Step ${currentStep}`}
                 </span>
-                <span className="text-slate-400 font-normal">
+                <span className="text-[#8E9790] font-normal">
                   {isHindi ? 'कुल 6' : 'of 6'}
                 </span>
-                <span className="text-slate-300">&bull;</span>
-                <span className="font-semibold text-slate-700">
+                <span className="text-[#D0CFC5]">&bull;</span>
+                <span className="font-semibold text-[#2D312E]">
                   {isHindi ? currentStepObj.labelHi : currentStepObj.labelEn}
                 </span>
               </span>
-              <span className="text-[11px] font-medium text-slate-500 hidden sm:inline">
+              <span className="text-[11px] font-medium text-[#8E9790] hidden sm:inline">
                 {Math.round((currentStep / 6) * 100)}%
               </span>
             </div>
@@ -150,10 +150,10 @@ export const PatientKiosk: React.FC<PatientKioskProps> = ({ onOpenDoctorAuth, mo
                       onClick={() => isDone && setCurrentStep(s.num)}
                       className={`h-2 flex-1 rounded-full transition-all duration-300 ${
                         isCurrent
-                          ? 'bg-teal-600 ring-2 ring-teal-600/30 shadow-xs'
+                          ? 'bg-[#8BA888] ring-2 ring-[#8BA888]/30 shadow-xs'
                           : isDone
-                          ? 'bg-teal-700 cursor-pointer hover:bg-teal-800'
-                          : 'bg-slate-200'
+                          ? 'bg-[#5B7558] cursor-pointer hover:bg-[#4a6048]'
+                          : 'bg-[#E8E7E0]'
                       }`}
                       title={isHindi ? s.labelHi : s.labelEn}
                     />
