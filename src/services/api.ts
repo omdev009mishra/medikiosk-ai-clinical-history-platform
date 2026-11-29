@@ -249,7 +249,7 @@ export const api = {
 
   // Healthcare Professionals & HPR Registry (Admin)
   async getDoctors(): Promise<{ success: boolean; data: DoctorUser[] }> {
-    const res = await apiFetch(`${API_BASE}/doctors`);
+    return safeFetchJson(`${API_BASE}/doctors`);
   },
 
   async getDoctor(id: string): Promise<{ success: boolean; data: DoctorUser }> {

@@ -23,8 +23,8 @@ interface HeaderProps {
   onOpenAudit: () => void;
   onOpenFHIR: () => void;
   activeRedFlagsCount?: number;
-  mode: 'GENERAL' | 'AYUSH';
-  onModeChange: (mode: 'GENERAL' | 'AYUSH') => void;
+  mode?: 'GENERAL' | 'AYUSH';
+  onModeChange?: (mode: 'GENERAL' | 'AYUSH') => void;
   authenticatedDoctor: DoctorUser | null;
   onDoctorLogout: () => void;
   onOpenDoctorLogin: () => void;
@@ -81,30 +81,12 @@ export const Header: React.FC<HeaderProps> = ({
             </div>
           </div>
 
-          {/* Center Subtle Ayush / General Mode Switcher (Quiet pills) */}
-          <div className="hidden md:flex items-center bg-[#F0F4EF] p-1 rounded-xl border border-[#E8E7E0] text-xs">
-            <button
-              type="button"
-              onClick={() => onModeChange('GENERAL')}
-              className={`px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer ${
-                mode === 'GENERAL'
-                  ? 'bg-white text-[#1F2922] shadow-xs'
-                  : 'text-[#5B635E] hover:text-[#1F2922]'
-              }`}
-            >
-              General OPD
-            </button>
-            <button
-              type="button"
-              onClick={() => onModeChange('AYUSH')}
-              className={`px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer ${
-                mode === 'AYUSH'
-                  ? 'bg-[#5B7558] text-white shadow-xs'
-                  : 'text-[#5B635E] hover:text-[#1F2922]'
-              }`}
-            >
-              AYUSH (दशविध परीक्षा)
-            </button>
+          {/* Center General OPD Mode Indicator */}
+          <div className="hidden md:flex items-center">
+            <div className="flex items-center gap-2 bg-[#F0F4EF] px-3.5 py-1.5 rounded-full border border-[#E8E7E0] text-xs font-semibold text-[#1F2922] shadow-2xs">
+              <span className="w-2 h-2 rounded-full bg-[#5B7558]"></span>
+              <span>General OPD</span>
+            </div>
           </div>
 
           {/* Right Header: Help, Emergency Support & Discreet Staff Access */}
@@ -313,7 +295,7 @@ export const Header: React.FC<HeaderProps> = ({
               </span>
             </div>
             <p className="text-xs text-slate-400">
-              Health Facility Registry (HFR) &bull; AIIA Central OPD
+              Health Facility Registry (HFR) &bull; Central Hospital OPD
             </p>
           </div>
         </div>

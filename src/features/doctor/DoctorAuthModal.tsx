@@ -37,9 +37,9 @@ export const PRESET_DOCTORS: DoctorUser[] = [
   {
     id: 'DOC_DR_KULKARNI',
     name: 'Dr. Sneha Kulkarni',
-    regNo: 'AYUSH-DEL-2016-441',
+    regNo: 'DMC-2016-44102',
     hprId: '91-4402-9912-1104',
-    department: 'Kayachikitsa & AYUSH OPD',
+    department: 'General OPD & Internal Medicine',
     chamber: 'Chamber 204',
     role: 'PHYSICIAN',
     avatarInitials: 'SK',

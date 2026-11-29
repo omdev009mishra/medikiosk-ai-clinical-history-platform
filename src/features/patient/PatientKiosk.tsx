@@ -316,7 +316,7 @@ export const PatientKiosk: React.FC<PatientKioskProps> = ({ onOpenDoctorAuth, mo
         <div className="max-w-3xl mx-auto px-4 flex items-center justify-between">
           <span className="flex items-center gap-1.5">
             <Shield className="w-3.5 h-3.5 text-teal-600" />
-            <span>Digital India &bull; Ministry of Ayush &bull; ABDM Compliant</span>
+            <span>Digital India &bull; National Health Authority &bull; ABDM Compliant</span>
           </span>
           <button
             type="button"

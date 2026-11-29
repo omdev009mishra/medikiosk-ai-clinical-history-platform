@@ -81,7 +81,7 @@ export const FHIRViewerModal: React.FC<FHIRViewerModalProps> = ({ isOpen, onClos
         <div className="bg-teal-50 border-b border-teal-100 px-6 py-2.5 flex items-center justify-between text-xs text-teal-800">
           <div className="flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 text-teal-600" />
-            <span>Standard compliant: <b>HL7 FHIR Release 4 &bull; Ayush EHR Specification</b></span>
+            <span>Standard compliant: <b>HL7 FHIR Release 4 &bull; ABDM EHR Specification</b></span>
           </div>
           <span className="bg-teal-200/60 text-teal-900 font-mono text-[11px] px-2 py-0.5 rounded">
             ResourceType: Bundle (type=document)
