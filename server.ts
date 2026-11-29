@@ -48,6 +48,7 @@ async function startServer() {
   const defaultAllowedOrigins = [
     'https://medikioskai.online',
     'https://www.medikioskai.online',
+    'https://medikiosk-ai-clinical-history-platform.vercel.app',
     'http://localhost:3000',
     'https://localhost:3000',
     'http://localhost:5173',
@@ -61,11 +62,17 @@ async function startServer() {
     .split(',')
     .map((o) => o.trim())
     .filter(Boolean);
+  const customDomain = (process.env.CUSTOM_DOMAIN || '').trim();
+  if (customDomain) {
+    envOrigins.push(`https://${customDomain}`, `https://www.${customDomain}`);
+  }
   const allowedOriginsSet = new Set([...defaultAllowedOrigins, ...envOrigins]);
 
   const isOriginPermitted = (origin: string): boolean => {
     if (allowedOriginsSet.has(origin)) return true;
     if (DEPLOYMENT_MODE === 'LOCAL_HOSPITAL' || !IS_PROD) return true;
+    // Allow vercel preview and production deployments
+    if (/^https:\/\/([a-z0-9-]+\.)?vercel\.app$/.test(origin)) return true;
     // Allow private hospital LAN networks in local mode
     if (/^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+)(:\d+)?$/.test(origin)) {
       return true;

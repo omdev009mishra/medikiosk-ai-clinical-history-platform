@@ -13,6 +13,7 @@ import {
 } from './medicalInterrogation';
 import { clinicalStore } from '../db/store';
 import { interviewSafetyService } from './interviewSafetyService';
+import { questionDeduplicationService } from './questionDeduplicationService';
 import { runValidationPipeline } from './clinicalValidationPipeline';
 import { generateClinicalExtraction } from '../ai/gemini';
 import { generateEncounterSummary } from './summaryGenerator';
@@ -605,6 +606,15 @@ export const adaptiveInterviewService = {
       role: 'ASSISTANT',
       content: aiOutput.assistantMessage,
       timestamp: new Date().toISOString(),
+    });
+
+    state.askedQuestions.push({
+      id: `turn_${state.questionCount + 1}`,
+      questionId: `turn_${state.questionCount + 1}`,
+      question: aiOutput.assistantMessage,
+      category: 'SYMPTOM_DETAILS',
+      purpose: aiOutput.reasonForQuestion || 'Clinical intake evaluation',
+      askedAt: new Date().toISOString(),
     });
 
     const lastQuestionTurn = [...state.conversationHistory].reverse().find((m) => m.role === 'ASSISTANT');

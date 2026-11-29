@@ -13,6 +13,8 @@
  * - Safe in SSR / Node / headless environments
  */
 
+import { getApiBaseUrl } from './api';
+
 export type TtsProviderId =
   | 'ai4bharat_indic_tts'
   | 'neural_tts'
@@ -375,9 +377,10 @@ export class ReliableTtsEngine {
         };
         this.activeCancelResolver = onCancelled;
 
-        fetch('/api/speech/tts', {
+        fetch(`${getApiBaseUrl()}/speech/tts`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
           body: JSON.stringify({
             text: cleanText,
             language: options.language || 'en',

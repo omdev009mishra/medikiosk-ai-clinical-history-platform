@@ -12,8 +12,10 @@ import {
 // Set VITE_API_BASE_URL to the backend origin when the frontend is hosted separately.
 // Leave it unset for the combined Express + Vite Docker deployment.
 function resolveApiBase(): string {
-  let origin = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  let origin = ((typeof import.meta !== 'undefined' && import.meta?.env?.VITE_API_BASE_URL) || '').trim().replace(/\/+$/, '');
   if (!origin) return '/api';
+  // Strip trailing /api if provided by environment to prevent duplicate /api/api
+  origin = origin.replace(/\/api$/, '');
   // In HTTPS contexts, ensure remote backend endpoints upgrade to https:// to prevent mixed-content blocking
   if (typeof window !== 'undefined' && window.location.protocol === 'https:') {
     if (origin.startsWith('http://') && !origin.includes('localhost') && !origin.includes('127.0.0.1')) {
@@ -23,6 +25,10 @@ function resolveApiBase(): string {
   return `${origin}/api`;
 }
 const API_BASE = resolveApiBase();
+
+export function getApiBaseUrl(): string {
+  return API_BASE;
+}
 
 let activeAuthToken: string | null = null;
 if (typeof window !== 'undefined' && window.sessionStorage) {
@@ -52,6 +58,97 @@ const apiFetch = (input: RequestInfo | URL, init: RequestInit = {}) => {
   }
   return fetch(input, { ...init, headers, credentials: 'include' });
 };
+
+export class ApiError extends Error {
+  status: number;
+  statusText: string;
+  data?: any;
+  url?: string;
+
+  constructor(message: string, status: number, statusText: string, data?: any, url?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.statusText = statusText;
+    this.data = data;
+    this.url = url;
+  }
+}
+
+let activeEncounterPromise: Promise<{ success: boolean; data: ClinicalEncounter }> | null = null;
+let activeEncounterKey: string | null = null;
+
+export async function safeFetchJson<T = any>(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  retries: number = 2
+): Promise<T> {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : (input as Request).url;
+  let attempt = 0;
+  let lastError: any = null;
+
+  while (attempt <= retries) {
+    attempt++;
+    try {
+      const res = await apiFetch(input, init);
+      const text = await res.text();
+      let data: any = null;
+
+      if (text && text.trim().length > 0) {
+        const trimmed = text.trim();
+        // Detect HTML fallback responses (e.g. 405 Method Not Allowed serving index.html fallback)
+        if (
+          trimmed.startsWith('<!DOCTYPE') ||
+          trimmed.startsWith('<html') ||
+          trimmed.startsWith('<head')
+        ) {
+          const errMsg = `Backend endpoint ${url} returned HTML fallback instead of JSON (HTTP ${res.status}). Verify backend routing.`;
+          console.error('[API Error]', errMsg);
+          throw new ApiError(errMsg, res.status, res.statusText, undefined, url);
+        }
+
+        try {
+          data = JSON.parse(text);
+        } catch {
+          throw new ApiError(
+            `Invalid JSON response from ${url} (HTTP ${res.status}): ${text.slice(0, 120)}`,
+            res.status,
+            res.statusText,
+            undefined,
+            url
+          );
+        }
+      }
+
+      if (!res.ok) {
+        const errorMsg =
+          data?.error?.message ||
+          data?.message ||
+          `API request to ${url} failed with HTTP ${res.status} (${res.statusText || 'Error'})`;
+        throw new ApiError(errorMsg, res.status, res.statusText, data, url);
+      }
+
+      if (data === null) {
+        return { success: res.ok } as unknown as T;
+      }
+
+      return data as T;
+    } catch (err: any) {
+      lastError = err;
+      // Do not retry 4xx client errors (400, 401, 403, 404, 405, 422) as they are definitive
+      if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+        throw err;
+      }
+      // If retries remain, wait with exponential backoff (300ms, 600ms)
+      if (attempt <= retries) {
+        const delay = Math.min(300 * Math.pow(2, attempt - 1), 1200);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
+  }
+
+  throw lastError;
+}
 
 export interface BharatStatusResponse {
   success: boolean;
@@ -119,12 +216,11 @@ export interface EncounterExportJsonResponse {
 export const api = {
   // Auth
   async loginDoctor(pin: string, doctorId: string = 'DOC_DR_VERMA') {
-    const res = await apiFetch(`${API_BASE}/auth/login`, {
+    const data = await safeFetchJson<any>(`${API_BASE}/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ role: 'DOCTOR', pin, doctorId }),
     });
-    const data = await res.json();
     if (data.success && data.token) {
       setApiAuthToken(data.token);
     }
@@ -132,12 +228,11 @@ export const api = {
   },
 
   async loginAdmin(pin: string): Promise<{ success: boolean; token?: string; admin?: AdminUser; error?: { message: string } }> {
-    const res = await apiFetch(`${API_BASE}/auth/admin/login`, {
+    const data = await safeFetchJson<{ success: boolean; token?: string; admin?: AdminUser; error?: { message: string } }>(`${API_BASE}/auth/admin/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ pin }),
     });
-    const data = await res.json();
     if (data.success && data.token) {
       setApiAuthToken(data.token);
     }
@@ -146,7 +241,7 @@ export const api = {
 
   async logout(): Promise<void> {
     try {
-      await apiFetch(`${API_BASE}/auth/logout`, { method: 'POST' });
+      await safeFetchJson(`${API_BASE}/auth/logout`, { method: 'POST' });
     } finally {
       setApiAuthToken(null);
     }
@@ -155,100 +250,101 @@ export const api = {
   // Healthcare Professionals & HPR Registry (Admin)
   async getDoctors(): Promise<{ success: boolean; data: DoctorUser[] }> {
     const res = await apiFetch(`${API_BASE}/doctors`);
-    return res.json();
   },
 
   async getDoctor(id: string): Promise<{ success: boolean; data: DoctorUser }> {
-    const res = await apiFetch(`${API_BASE}/doctors/${id}`);
-    return res.json();
+    return safeFetchJson(`${API_BASE}/doctors/${id}`);
   },
 
   async registerDoctor(doctorData: Partial<DoctorUser>): Promise<{ success: boolean; data: DoctorUser; error?: { message: string } }> {
-    const res = await apiFetch(`${API_BASE}/doctors`, {
+    return safeFetchJson(`${API_BASE}/doctors`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(doctorData),
     });
-    return res.json();
   },
 
   async updateDoctor(id: string, updates: Partial<DoctorUser>): Promise<{ success: boolean; data: DoctorUser; error?: { message: string } }> {
-    const res = await apiFetch(`${API_BASE}/doctors/${id}`, {
+    return safeFetchJson(`${API_BASE}/doctors/${id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(updates),
     });
-    return res.json();
   },
 
   async deleteDoctor(id: string): Promise<{ success: boolean; message?: string; error?: { message: string } }> {
-    const res = await apiFetch(`${API_BASE}/doctors/${id}`, {
+    return safeFetchJson(`${API_BASE}/doctors/${id}`, {
       method: 'DELETE',
     });
-    return res.json();
   },
 
   async verifyHPR(hprId: string, regNo?: string, council?: string) {
-    const res = await apiFetch(`${API_BASE}/hpr/verify`, {
+    return safeFetchJson(`${API_BASE}/hpr/verify`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ hprId, regNo, council }),
     });
-    return res.json();
   },
 
   // Patients
   async getPatients(): Promise<{ success: boolean; data: Patient[] }> {
-    const res = await apiFetch(`${API_BASE}/patients`);
-    return res.json();
+    return safeFetchJson(`${API_BASE}/patients`);
   },
 
   async getPatient(id: string): Promise<{ success: boolean; data: Patient }> {
-    const res = await apiFetch(`${API_BASE}/patients/${id}`);
-    return res.json();
+    return safeFetchJson(`${API_BASE}/patients/${id}`);
   },
 
   async createPatient(patient: Partial<Patient>): Promise<{ success: boolean; data: Patient; error?: string }> {
-    const res = await apiFetch(`${API_BASE}/patients`, {
+    return safeFetchJson(`${API_BASE}/patients`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patient),
     });
-    return res.json();
   },
 
   // Encounters
   async createEncounter(patientId: string, mode: 'GENERAL' | 'AYUSH' = 'GENERAL', language: string = 'hi'): Promise<{ success: boolean; data: ClinicalEncounter }> {
-    const res = await apiFetch(`${API_BASE}/encounters`, {
+    const callKey = `${patientId}_${mode}_${language}`;
+    if (activeEncounterPromise && activeEncounterKey === callKey) {
+      return activeEncounterPromise;
+    }
+
+    const promise = safeFetchJson<{ success: boolean; data: ClinicalEncounter }>(`${API_BASE}/encounters`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ patientId, mode, language }),
+    }).finally(() => {
+      if (activeEncounterKey === callKey) {
+        activeEncounterPromise = null;
+        activeEncounterKey = null;
+      }
     });
-    return res.json();
+
+    activeEncounterPromise = promise;
+    activeEncounterKey = callKey;
+    return promise;
   },
 
   async getEncounter(id: string): Promise<{ success: boolean; data: { encounter: ClinicalEncounter; patient: Patient } }> {
-    const res = await apiFetch(`${API_BASE}/encounters/${id}`);
-    return res.json();
+    return safeFetchJson(`${API_BASE}/encounters/${id}`);
   },
 
   async updateConsent(encounterId: string, status: 'GRANTED' | 'REVOKED' = 'GRANTED', method: string = 'AUDIO_GUIDED') {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/consent`, {
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/consent`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status, method }),
     });
-    return res.json();
   },
 
   // History & Intake
   async startHistory(encounterId: string, complaintText?: string, mode?: 'GENERAL' | 'AYUSH') {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/history/start`, {
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/history/start`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ complaintText, mode }),
     });
-    return res.json();
   },
 
   async answerQuestion(
@@ -259,12 +355,11 @@ export const api = {
     answeredIds: string[] = [],
     rawUtterance?: string
   ) {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/history/answer`, {
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/history/answer`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ questionId, answer, source, answeredIds, rawUtterance }),
     });
-    return res.json();
   },
 
   // Documents
@@ -278,73 +373,65 @@ export const api = {
       rawText?: string;
     }
   ): Promise<{ success: boolean; data: { document: DocumentRecord; allTimeline: any[] } }> {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/documents`, {
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/documents`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(documentData),
     });
-    return res.json();
   },
 
   // Summary & Verification
   async generateSummary(encounterId: string): Promise<{ success: boolean; data: AIClinicalSummary }> {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/summary/generate`, {
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/summary/generate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
     });
-    return res.json();
   },
 
   async editSummary(encounterId: string, updatedSections: Record<string, string>, doctorNotes?: string) {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/summary/edit`, {
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/summary/edit`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ updatedSections, doctorNotes }),
     });
-    return res.json();
   },
 
   async confirmSummary(encounterId: string, doctorId: string, doctorNotes?: string) {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/summary/confirm`, {
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/summary/confirm`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ doctorId, doctorNotes }),
     });
-    return res.json();
   },
 
   async rejectSummary(encounterId: string, doctorId: string, reason: string) {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/summary/reject`, {
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/summary/reject`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ doctorId, reason }),
     });
-    return res.json();
   },
 
   // Doctor queue
   async getDoctorQueue(): Promise<{ success: boolean; data: any[] }> {
-    const res = await apiFetch(`${API_BASE}/doctor/encounters`);
-    return res.json();
+    return safeFetchJson(`${API_BASE}/doctor/encounters`);
   },
 
   // Casualty / Emergency Escalation & Staff Notification
   async escalateCasualty(encounterId: string, category?: string, reason?: string) {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/casualty/escalate`, {
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/casualty/escalate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ category, reason }),
     });
-    return res.json();
   },
 
   async notifyCasualtyStaff(encounterId: string, note?: string) {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/casualty/notify-staff`, {
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/casualty/notify-staff`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ note }),
     });
-    return res.json();
   },
 
   async escalateEmergency(encounterId: string, category?: string, reason?: string) {
@@ -357,107 +444,93 @@ export const api = {
 
   // ABDM & HIS
   async verifyABHA(abhaNumberOrAddress: string) {
-    const res = await apiFetch(`${API_BASE}/abdm/verify-abha`, {
+    return safeFetchJson(`${API_BASE}/abdm/verify-abha`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ abhaNumberOrAddress }),
     });
-    return res.json();
   },
 
   async getFHIRBundle(encounterId: string) {
-    const res = await apiFetch(`${API_BASE}/abdm/export-fhir/${encounterId}`);
-    return res.json();
+    return safeFetchJson(`${API_BASE}/abdm/export-fhir/${encounterId}`);
   },
 
   async syncHIS(encounterId: string) {
-    const res = await apiFetch(`${API_BASE}/his/sync/${encounterId}`, {
+    return safeFetchJson(`${API_BASE}/his/sync/${encounterId}`, {
       method: 'POST',
     });
-    return res.json();
   },
 
   // Audit
   async getAuditLogs(): Promise<{ success: boolean; data: AuditLog[] }> {
-    const res = await apiFetch(`${API_BASE}/audit/logs`);
-    return res.json();
+    return safeFetchJson(`${API_BASE}/audit/logs`);
   },
 
   // Speech Recognition (Faster-Whisper Proxy)
   async transcribeSpeech(base64Audio: string, mimeType: string = 'audio/webm', fileName: string = 'recording.webm', language?: string) {
-    const res = await apiFetch(`${API_BASE}/speech/transcribe`, {
+    return safeFetchJson(`${API_BASE}/speech/transcribe`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ base64Audio, mimeType, fileName, language }),
     });
-    return res.json();
   },
 
   // Clinical Validation & Reconciliation (Phase 4)
   async getEncounterValidation(encounterId: string) {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/validation`);
-    return res.json();
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/validation`);
   },
 
   async patientConfirmFact(encounterId: string, factId: string, confirmed: boolean = true) {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/facts/${factId}/patient-confirm`, {
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/facts/${factId}/patient-confirm`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ confirmed }),
     });
-    return res.json();
   },
 
   async resolveReviewItem(encounterId: string, reviewId: string, doctorId: string = 'DOC_DR_VERMA', resolutionNote?: string) {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/review-items/${reviewId}/resolve`, {
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/review-items/${reviewId}/resolve`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ doctorId, resolutionNote }),
     });
-    return res.json();
   },
 
   // Phase 5 — Clinical Brief & Doctor Actions
   async getClinicalBrief(encounterId: string) {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/clinical-brief`);
-    return res.json();
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/clinical-brief`);
   },
 
   async getAuditTrail(encounterId: string) {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/audit-trail`);
-    return res.json();
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/audit-trail`);
   },
 
   async doctorConfirmFact(encounterId: string, factId: string) {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/facts/${factId}/doctor-confirm`, {
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/facts/${factId}/doctor-confirm`, {
       method: 'POST',
     });
-    return res.json();
   },
 
   async doctorEditFact(encounterId: string, factId: string, editedValue: any) {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/facts/${factId}/doctor-edit`, {
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/facts/${factId}/doctor-edit`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ editedValue }),
     });
-    return res.json();
   },
 
   async doctorRejectFact(encounterId: string, factId: string, reason?: string) {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/facts/${factId}/doctor-reject`, {
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/facts/${factId}/doctor-reject`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ reason }),
     });
-    return res.json();
   },
 
   async doctorFlagFact(encounterId: string, factId: string) {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/facts/${factId}/flag`, {
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/facts/${factId}/flag`, {
       method: 'POST',
     });
-    return res.json();
   },
 
   // Phase 6 — Patient Registration, Encounter Lifecycle, Auth & Dashboard
@@ -468,72 +541,62 @@ export const api = {
     phoneNumber: string;
     abhaId?: string;
   }) {
-    const res = await apiFetch(`${API_BASE}/patients`, {
+    return safeFetchJson(`${API_BASE}/patients`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patientData),
     });
-    return res.json();
   },
 
   async searchPatients(query: string) {
-    const res = await apiFetch(`${API_BASE}/patients/search?query=${encodeURIComponent(query)}`);
-    return res.json();
+    return safeFetchJson(`${API_BASE}/patients/search?query=${encodeURIComponent(query)}`);
   },
 
   async getPatientById(patientId: string) {
-    const res = await apiFetch(`${API_BASE}/patients/${patientId}`);
-    return res.json();
+    return safeFetchJson(`${API_BASE}/patients/${patientId}`);
   },
 
   async getPatientHistory(patientId: string) {
-    const res = await apiFetch(`${API_BASE}/patients/${patientId}/history`);
-    return res.json();
+    return safeFetchJson(`${API_BASE}/patients/${patientId}/history`);
   },
 
   async createPatientEncounter(patientId: string, options: { mode?: string; language?: string }) {
-    const res = await apiFetch(`${API_BASE}/patients/${patientId}/encounters`, {
+    return safeFetchJson(`${API_BASE}/patients/${patientId}/encounters`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(options),
     });
-    return res.json();
   },
 
   async completeEncounter(encounterId: string) {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/complete`, {
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/complete`, {
       method: 'POST',
     });
-    return res.json();
   },
 
   async loginUser(email: string, password: string) {
-    const res = await apiFetch(`${API_BASE}/auth/login`, {
+    return safeFetchJson(`${API_BASE}/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email, password }),
     });
-    return res.json();
   },
 
   async getCurrentUser() {
-    const res = await apiFetch(`${API_BASE}/auth/me`);
-    return res.json();
+    return safeFetchJson(`${API_BASE}/auth/me`);
   },
 
   async getDashboardOverview() {
-    const res = await apiFetch(`${API_BASE}/dashboard/overview`);
-    return res.json();
+    return safeFetchJson(`${API_BASE}/dashboard/overview`);
   },
 
   // Phase 7 — Adaptive AI Clinical Interview Engine
   async startAdaptiveInterview(encounterId: string, language: string = 'en') {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/interview/start`, {
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/interview/start`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ language }),
     });
-    return res.json();
   },
 
   async respondAdaptiveInterview(
@@ -542,24 +605,21 @@ export const api = {
     language: string = 'en',
     askedQuestionIds: string[] = []
   ) {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/interview/respond`, {
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/interview/respond`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ answer, language, askedQuestionIds }),
     });
-    return res.json();
   },
 
   async getAdaptiveInterviewState(encounterId: string) {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/interview`);
-    return res.json();
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/interview`);
   },
 
   async completeAdaptiveInterview(encounterId: string) {
-    const res = await apiFetch(`${API_BASE}/encounters/${encounterId}/interview/complete`, {
+    return safeFetchJson(`${API_BASE}/encounters/${encounterId}/interview/complete`, {
       method: 'POST',
     });
-    return res.json();
   },
 
   // Direct Medical Interrogation Endpoints (Ported from ZIP)
@@ -572,12 +632,11 @@ export const api = {
     isInitial?: boolean;
     isLanguageSwitch?: boolean;
   }) {
-    const res = await apiFetch(`${API_BASE}/medical/next-question`, {
+    return safeFetchJson(`${API_BASE}/medical/next-question`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
     });
-    return res.json();
   },
 
   async requestMedicalSummary(params: {
@@ -585,23 +644,20 @@ export const api = {
     structuredHistory: any;
     language?: string;
   }) {
-    const res = await apiFetch(`${API_BASE}/medical/summary`, {
+    return safeFetchJson(`${API_BASE}/medical/summary`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
     });
-    return res.json();
   },
 
   // Build for Bharat Endpoints
   async getBharatStatus(): Promise<BharatStatusResponse> {
-    const res = await apiFetch(`${API_BASE}/bharat/status`);
-    return res.json();
+    return safeFetchJson(`${API_BASE}/bharat/status`);
   },
 
   async getBharatDemoScenarios(): Promise<BharatDemoScenariosResponse> {
-    const res = await apiFetch(`${API_BASE}/bharat/demo/scenarios`);
-    return res.json();
+    return safeFetchJson(`${API_BASE}/bharat/demo/scenarios`);
   },
 
   async submitVoiceConsent(
@@ -609,28 +665,25 @@ export const api = {
     transcript: string,
     language?: string
   ): Promise<VoiceConsentResponse> {
-    const res = await apiFetch(`${API_BASE}/encounters/${encodeURIComponent(encounterId)}/consent/voice`, {
+    return safeFetchJson(`${API_BASE}/encounters/${encodeURIComponent(encounterId)}/consent/voice`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ transcript, ...(language !== undefined ? { language } : {}) }),
     });
-    return res.json();
   },
 
   async confirmOrCorrectInterview(
     encounterId: string,
     payload: InterviewConfirmPayload
   ): Promise<InterviewConfirmResponse> {
-    const res = await apiFetch(`${API_BASE}/encounters/${encodeURIComponent(encounterId)}/interview/confirm`, {
+    return safeFetchJson(`${API_BASE}/encounters/${encodeURIComponent(encounterId)}/interview/confirm`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    return res.json();
   },
 
   async exportEncounterJson(encounterId: string): Promise<EncounterExportJsonResponse> {
-    const res = await apiFetch(`${API_BASE}/encounters/${encodeURIComponent(encounterId)}/export-json`);
-    return res.json();
+    return safeFetchJson(`${API_BASE}/encounters/${encodeURIComponent(encounterId)}/export-json`);
   },
 };

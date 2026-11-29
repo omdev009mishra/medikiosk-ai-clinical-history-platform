@@ -89,7 +89,23 @@ SAFETY & EMERGENCY ESCALATION RULES:
   - Issue a calm, warning-based emergency escalation message in the patient's active language:
     - English: "Based on what you've told me, you may need immediate medical attention. Please remain calm, stay with a family member or nearby staff member, and proceed directly to the Emergency / Casualty desk."
     - Hindi: "आपके द्वारा बताए गए लक्षणों के आधार पर, आपको तुरंत चिकित्सकीय ध्यान (Immediate Medical Attention) की आवश्यकता हो सकती है। कृपया घबराएं नहीं। अपने किसी परिजन या अस्पताल कर्मी के साथ तुरंत आपातकालीन (Casualty/Emergency) कक्ष में जाएं।"
-  - Do NOT continue questionnaire.`;
+  - Do NOT continue questionnaire.
+
+ANTI-LOOP & PROGRESSION RULES:
+* NEVER repeat a question or inquiry that has already been asked or answered in the conversation history or completedStages.
+* PAIN PROGRESSION / GETTING BETTER OR WORSE:
+  - If the patient is asked or answers whether their pain or symptom is getting better, worse, staying the same, fluctuating, or if they give short answers ("better", "worse", "yes", "no", "sometimes", "not sure", "don't know", "skip"):
+    1. Immediately accept and record this in structuredHistory.progression.
+    2. Add "progression" to structuredHistory.completedStages.
+    3. NEVER ask the progression question ("is it getting better or worse") again.
+    4. Move directly to the next unexamined clinical area (such as triggers, relieving factors, radiation, or associated symptoms).
+* SHORT ANSWERS & UNCERTAINTY:
+  - Patients frequently respond with brief answers: "yes", "no", "sometimes", "a little", "not sure", "skip", "don't know".
+  - Always interpret these short answers in the context of the question just asked.
+  - Never treat a short or uncertain answer as an invalid response that triggers repeating the exact same question.
+  - If the patient says "skip", "not sure", or cannot answer, mark the field as "unspecified" or "skipped", acknowledge respectfully, and proceed to the next topic.
+* LIMIT CLARIFICATIONS:
+  - Never ask more than ONE clarification for any clinical topic. If still unclear or skipped, record what was understood and move on.`;
 
 export function getFallbackInitialQuestion(language: string): GeminiResponse {
   const lang = (language || 'en').toLowerCase();
@@ -367,13 +383,16 @@ Return ONLY valid JSON matching this schema:
 Analyze the user's latest response and clinical conversation to determine the next action in medical history-taking.
 
 CURRENT PROGRESS:
-Current Question Number: ${questionNumber} of 14 maximum allowed questions.
+Current Question Number: ${questionNumber} of 12 maximum allowed questions.
 Active / Requested Language: "${language}"
 
 ${priorOcrContext ? `PRIOR MEDICAL RECORDS / LABS FROM OCR (Consider for context, contradictions, and pertinent questions):\n${priorOcrContext}\n` : ''}
 
 EXISTING STRUCTURED CLINICAL DATA (Standardized in English):
 ${JSON.stringify(structuredHistory, null, 2)}
+
+COMPLETED ASSESSMENT STAGES:
+${JSON.stringify((structuredHistory as any)?.completedStages || [])}
 
 CONVERSATION HISTORY:
 ${history.map((h: { role: string; message: string; questionNumber?: number }) => `[${h.role.toUpperCase()}${h.questionNumber ? ` (Q${h.questionNumber})` : ''}]: ${h.message}`).join('\n')}
@@ -390,10 +409,12 @@ CRITICAL INSTRUCTIONS:
    - The output "assistantMessage" and "options" MUST be in the active language (if detectedLanguage is Hindi, output in Hindi script; if Marathi, Marathi script; if English, English; etc.).
    - NEVER switch to English if the user is communicating in Hindi, Marathi, etc.
 
-2. Clinical Data Extraction:
-   - Extract ALL newly provided medical details from the latest answer (e.g. location, onset, duration, character, severity, radiation, triggers, relieving factors, accompanying symptoms, fever, prior episodes, medications, allergies, etc.).
+2. Clinical Data Extraction & Stage Completion:
+   - Extract ALL newly provided medical details from the latest answer (e.g. location, onset, duration, character, severity, progression, radiation, triggers, relieving factors, accompanying symptoms, fever, prior episodes, medications, allergies, etc.).
    - Merge these into the updated structuredHistory in standardized English keys and values so that the internal state is language-neutral.
-   - Remember everything said previously. NEVER ask a question for information already provided or clearly implied.
+   - Maintain "completedStages" array in structuredHistory tracking all completed stages (e.g. "chiefComplaint", "onset", "duration", "severity", "progression", "location", "character", "associatedSymptoms").
+   - Once a topic or stage is completed, or already answered in conversation history, NEVER ask about it again.
+   - For pain progression (getting better or worse): recognize short answers ("better", "worse", "same", "sometimes", "yes", "no", "not sure", "skip"). Record immediately into structuredHistory.progression and mark "progression" in completedStages. Never ask about progression again.
 
 3. Safety / Red-Flag Screening:
    - Screen for critical emergency/red-flag symptoms. Examples:
@@ -418,7 +439,7 @@ CRITICAL INSTRUCTIONS:
      * Do NOT continue questionnaire.
 
 4. Completion Decision:
-   - If questionNumber >= 14, or if sufficient high-value clinical information has been gathered to create a thorough intake history:
+   - If questionNumber >= 12, or if sufficient high-value clinical information has been gathered to create a thorough intake history:
      * Set status = "complete"
      * Set riskLevel = "normal"
      * Provide a warm, polite closing assistantMessage in the active language informing them their intake summary has been prepared for the doctor.
@@ -436,7 +457,7 @@ CRITICAL INSTRUCTIONS:
    - Formulate the SINGLE highest-value clinical question that is missing for THIS specific complaint in the active language.
    - Provide 3 to 6 helpful, mutually exclusive shortcut answer options in the SAME language, or an empty array [] if open-ended narrative is clearly better.
    - NON-REPETITION & PROGRESSION RULES:
-     * Never repeat a question or inquiry that has already been asked in the conversation history.
+     * Never repeat a question or inquiry that has already been asked in the conversation history or completedStages.
      * If the patient provided details (e.g. onset, character, symptoms, location), immediately acknowledge and proceed to a different unexamined clinical aspect (e.g., radiation, aggravating/relieving factors, fever, vomiting, medications taken).
      * Two consecutive assistant questions must NEVER have identical or repetitive phrasing.
 
@@ -474,7 +495,7 @@ Return ONLY a valid JSON object matching this schema:
         systemInstruction: MEDICAL_SYSTEM_INSTRUCTION,
         temperature: 0.2,
       });
-      return normalizeGeminiResponse(parsed, language, questionNumber);
+      return normalizeGeminiResponse(parsed, language, questionNumber, structuredHistory);
     } catch (geminiErr: any) {
       console.warn(`[Gemini Interrogation Engine] Gemini error: ${geminiErr?.message}. Falling back to local AI...`);
     }
@@ -483,7 +504,7 @@ Return ONLY a valid JSON object matching this schema:
   // Fallback to local Ollama AI
   try {
     const localResult = await generateWithLocalFallback(prompt, MEDICAL_SYSTEM_INSTRUCTION);
-    return normalizeGeminiResponse(localResult, language, questionNumber);
+    return normalizeGeminiResponse(localResult, language, questionNumber, structuredHistory);
   } catch (localErr: any) {
     console.warn('[Medical Interrogation Engine] Both Gemini and local AI unavailable; falling back to deterministic clinical engine:', localErr?.message || localErr);
     if (isInitial) {
@@ -506,7 +527,8 @@ Return ONLY a valid JSON object matching this schema:
 function normalizeGeminiResponse(
   raw: any,
   requestedLanguage: string,
-  fallbackQuestionNumber: number
+  fallbackQuestionNumber: number,
+  incomingStructuredHistory?: StructuredMedicalHistory
 ): GeminiResponse {
   const status = raw?.status === 'complete' || raw?.status === 'urgent_stop' ? raw.status : 'continue';
   const riskLevel = raw?.riskLevel === 'urgent' || status === 'urgent_stop' ? 'urgent' : 'normal';
@@ -522,6 +544,14 @@ function normalizeGeminiResponse(
 
   const structuredHistory: StructuredMedicalHistory =
     raw?.structuredHistory && typeof raw.structuredHistory === 'object' ? raw.structuredHistory : {};
+
+  // Preserve completedStages across AI turns
+  const incomingStages = (incomingStructuredHistory as any)?.completedStages || [];
+  const existingStages = (structuredHistory as any)?.completedStages || [];
+  const mergedStages = Array.from(new Set([...incomingStages, ...existingStages]));
+  if (mergedStages.length > 0) {
+    (structuredHistory as any).completedStages = mergedStages;
+  }
 
   return {
     status,

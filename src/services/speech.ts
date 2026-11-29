@@ -1,5 +1,6 @@
 // Web Speech Recognition, MediaRecorder, AudioContext VAD & Speech Services for MediKiosk
 import { speakText, stopTextToSpeech } from './textToSpeech';
+import { getApiBaseUrl } from './api';
 
 export const SILENCE_DURATION = 1800; // 1.8 seconds of silence after speech to stop recording
 export const SPEECH_THRESHOLD = 0.018; // Calibrated RMS audio energy threshold for reliable speech detection
@@ -489,8 +490,9 @@ export async function sendAudioBlob(
   }
 
   try {
-    const res = await fetch('/api/speech/transcribe', {
+    const res = await fetch(`${getApiBaseUrl()}/speech/transcribe`, {
       method: 'POST',
+      credentials: 'include',
       body: formData,
     });
 
