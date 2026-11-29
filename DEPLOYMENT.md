@@ -241,10 +241,6 @@ curl -X POST http://localhost:3000/api/sync/trigger
 | Stop Stack | `docker compose down` |
 | Rebuild Application (Cloud) | `docker compose up -d --build app` |
 | Rebuild Application (Hospital) | `docker compose --profile hospital build && docker compose --profile hospital up -d` |
-| Run Deduplication Suite | `node scratch/test_patient_deduplication.js` |
-| Run Hybrid Sync Suite | `node scratch/test_hybrid_sync.js` |
-| Run Casualty Pipeline Suite | `node scratch/test_emergency_pipeline.js` |
-| Run Restart Persistence Audit | `node scratch/test_restart_persistence.cjs --setup && node scratch/test_restart_persistence.cjs --verify` |
 | TypeScript Validation | `npx tsc --noEmit` |
 | Production Build | `npm run build` |
 

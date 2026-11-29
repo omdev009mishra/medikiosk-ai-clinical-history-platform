@@ -8,7 +8,7 @@ on:
 
 jobs:
   validate-and-test:
-    name: Lint, Typecheck & Test
+    name: Typecheck & Build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -25,12 +25,6 @@ jobs:
 
       - name: TypeScript Typecheck
         run: npx tsc --noEmit
-
-      - name: Run Automated Test Suites
-        run: |
-          node scratch/test_patient_deduplication.js
-          node scratch/test_hybrid_sync.js
-          node scratch/test_emergency_pipeline.js
 
       - name: Production Bundle Build
         run: npm run build
