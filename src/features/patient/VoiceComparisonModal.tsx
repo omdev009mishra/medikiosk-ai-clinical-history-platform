@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { X, Play, Square, Volume2, CheckCircle2, AlertCircle, Headphones } from 'lucide-react';
+import { getApiBaseUrl } from '../../services/api';
 
 interface AudioSample {
   voice_key: string;
@@ -48,8 +49,11 @@ export const VoiceComparisonModal: React.FC<VoiceComparisonModalProps> = ({
     }
 
     setLoading(true);
-    fetch('/api/speech/audio-samples')
-      .then((res) => res.json())
+    fetch(`${getApiBaseUrl()}/speech/audio-samples`, { credentials: 'include' })
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      })
       .then((data) => {
         if (data.success && Array.isArray(data.samples)) {
           setManifest(data.samples);

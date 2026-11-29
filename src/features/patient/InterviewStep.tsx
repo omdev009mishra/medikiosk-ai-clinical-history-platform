@@ -1352,9 +1352,9 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
 
   if (!encounter?.id) {
     return (
-      <div className="max-w-xl mx-auto my-12 p-8 bg-white rounded-3xl border border-slate-200 text-center space-y-4 shadow-sm">
-        <Loader2 className="w-8 h-8 animate-spin text-teal-600 mx-auto" />
-        <p className="text-sm font-bold text-slate-700">
+      <div className="max-w-xl mx-auto my-12 p-8 bg-white rounded-3xl border border-[#E8E7E0] text-center space-y-4 shadow-sm">
+        <Loader2 className="w-8 h-8 animate-spin text-[#2D5A43] mx-auto" />
+        <p className="text-sm font-medium text-[#1F2937]">
           {isHindi ? 'क्लिनिकल साक्षात्कार लोड हो रहा है...' : 'Initializing clinical interview encounter...'}
         </p>
       </div>

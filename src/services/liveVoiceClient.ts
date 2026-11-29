@@ -61,6 +61,7 @@ export interface LiveVoiceCallbacks {
 }
 
 import { getCachedMicrophoneStream } from './sharedAudioSession';
+import { getApiBaseUrl } from './api';
 
 export class StreamingAudioPlayer {
   private audioCtx: AudioContext | null = null;
@@ -396,14 +397,14 @@ export class LiveVoiceClient {
   private getWebSocketBaseUrl(): string {
     const isPageHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
 
-    const configuredWs = (import.meta.env.VITE_WS_BASE_URL || '').trim().replace(/\/+$/, '');
+    const configuredWs = (import.meta.env.VITE_WS_BASE_URL || '').trim().replace(/\/+$/, '').replace(/\/api$/, '');
     if (configuredWs) {
       if (isPageHttps && configuredWs.startsWith('ws://') && !configuredWs.includes('localhost') && !configuredWs.includes('127.0.0.1')) {
         return configuredWs.replace(/^ws:\/\//, 'wss://');
       }
       return configuredWs;
     }
-    const configuredApi = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+    const configuredApi = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '').replace(/\/api$/, '');
     if (configuredApi) {
       if (configuredApi.startsWith('https://')) {
         return configuredApi.replace(/^https:\/\//, 'wss://');
@@ -778,9 +779,10 @@ export class LiveVoiceClient {
         ? 'नमस्ते! मैं आपकी सहायता के लिए तैयार हूँ। आपकी आवाज़ साफ़ सुनाई दे रही है।'
         : 'Hello! I am ready to assist you. Your speakers and audio are working clearly.';
 
-      const res = await fetch('/api/speech/tts', {
+      const res = await fetch(`${getApiBaseUrl()}/speech/tts`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({
           text: testPhrase,
           language: this.language,

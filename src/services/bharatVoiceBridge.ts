@@ -5,6 +5,7 @@ import {
   SpeechService,
   getExtensionFromMimeType,
 } from './speech';
+import { getApiBaseUrl } from './api';
 
 export interface VoiceCapabilities {
   speechRecognition: boolean;
@@ -719,8 +720,9 @@ export class HandsFreeAsrController {
       formData.append('audio', recording.blob, fileName);
       formData.append('language', apiLanguage);
 
-      const res = await fetch('/api/speech/transcribe', {
+      const res = await fetch(`${getApiBaseUrl()}/speech/transcribe`, {
         method: 'POST',
+        credentials: 'include',
         body: formData,
         signal: uploadAbort.signal,
       });

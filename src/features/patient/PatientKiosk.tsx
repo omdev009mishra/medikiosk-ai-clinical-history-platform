@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { RotateCcw, Check, ArrowLeft, Loader2, Sparkles, Shield, Lock } from 'lucide-react';
+import { RotateCcw, Check, ArrowLeft, Loader2, Sparkles, Shield, Lock, AlertTriangle, RotateCw } from 'lucide-react';
 import { ClinicalEncounter, LanguageCode, Patient, IntakeMode } from '../../types/client';
 import { LanguageStep } from './LanguageStep';
 import { IdentifyStep } from './IdentifyStep';
@@ -20,6 +20,8 @@ export const PatientKiosk: React.FC<PatientKioskProps> = ({ onOpenDoctorAuth, mo
   const [language, setLanguage] = useState<LanguageCode>('hi');
   const [patient, setPatient] = useState<Patient | null>(null);
   const [encounter, setEncounter] = useState<ClinicalEncounter | null>(null);
+  const [encounterError, setEncounterError] = useState<string | null>(null);
+  const [isCreatingEncounter, setIsCreatingEncounter] = useState(false);
 
   const steps = [
     { num: 1, labelHi: 'भाषा', labelEn: 'Language' },
@@ -37,20 +39,44 @@ export const PatientKiosk: React.FC<PatientKioskProps> = ({ onOpenDoctorAuth, mo
     setCurrentStep(1);
     setPatient(null);
     setEncounter(null);
+    setEncounterError(null);
+    setIsCreatingEncounter(false);
     setLanguage('hi');
+  };
+
+  const initEncounter = async (patientId?: string) => {
+    if (encounter || isCreatingEncounter) return;
+    setIsCreatingEncounter(true);
+    setEncounterError(null);
+    const patId = patientId || patient?.id || 'PAT_001';
+    try {
+      const res = await api.createEncounter(patId, mode, language);
+      if (res.success && res.data) {
+        setEncounter(res.data);
+      } else {
+        setEncounterError(
+          isHindi
+            ? 'क्लिनिकल सत्र प्रारंभ करने में समस्या हुई। कृपया पुनः प्रयास करें।'
+            : 'Failed to initialize clinical encounter. Please retry.'
+        );
+      }
+    } catch (err: any) {
+      console.error('[PatientKiosk] Failed to auto-create encounter:', err);
+      const msg = err?.message || (
+        isHindi
+          ? 'सर्वर से संपर्क नहीं हो सका। कृपया पुनः प्रयास करें।'
+          : 'Unable to connect to clinical server. Please try again.'
+      );
+      setEncounterError(msg);
+    } finally {
+      setIsCreatingEncounter(false);
+    }
   };
 
   // When patient is identified, create or load active encounter
   const handlePatientIdentified = async (p: Patient) => {
     setPatient(p);
-    try {
-      const res = await api.createEncounter(p.id, mode, language);
-      if (res.success) {
-        setEncounter(res.data);
-      }
-    } catch (e) {
-      console.error('Error creating encounter:', e);
-    }
+    initEncounter(p.id);
   };
 
   // Ensure patient exists if navigating forward
@@ -73,17 +99,10 @@ export const PatientKiosk: React.FC<PatientKioskProps> = ({ onOpenDoctorAuth, mo
 
   // Ensure encounter exists if navigating to step 4 or beyond
   useEffect(() => {
-    if (currentStep >= 4 && !encounter) {
-      const patId = patient?.id || 'PAT_001';
-      api.createEncounter(patId, mode, language).then((res) => {
-        if (res.success && res.data) {
-          setEncounter(res.data);
-        }
-      }).catch((err) => {
-        console.error('[PatientKiosk] Failed to auto-create encounter:', err);
-      });
+    if (currentStep >= 4 && !encounter && !encounterError && !isCreatingEncounter) {
+      initEncounter();
     }
-  }, [currentStep, encounter, patient, mode, language]);
+  }, [currentStep, encounter, encounterError, isCreatingEncounter]);
 
   const handleConsentGranted = async () => {
     if (encounter) {
@@ -221,11 +240,35 @@ export const PatientKiosk: React.FC<PatientKioskProps> = ({ onOpenDoctorAuth, mo
               onNext={() => setCurrentStep(5)}
             />
           ) : (
-            <div className="max-w-md mx-auto my-12 p-8 bg-white rounded-3xl border border-slate-200 text-center space-y-4 shadow-sm">
-              <Loader2 className="w-8 h-8 animate-spin text-teal-600 mx-auto" />
-              <p className="text-sm font-bold text-slate-700">
-                {isHindi ? 'क्लिनिकल साक्षात्कार लोड हो रहा है...' : 'Initializing clinical interview session...'}
-              </p>
+            <div className="max-w-md mx-auto my-12 p-8 bg-white rounded-3xl border border-[#E8E7E0] text-center space-y-4 shadow-sm">
+              {encounterError ? (
+                <>
+                  <div className="w-12 h-12 rounded-full bg-red-50 text-red-600 flex items-center justify-center mx-auto">
+                    <AlertTriangle className="w-6 h-6 text-red-500" />
+                  </div>
+                  <h3 className="text-base font-serif font-bold text-[#1F2937]">
+                    {isHindi ? 'सत्र प्रारंभ करने में समस्या' : 'Connection Problem'}
+                  </h3>
+                  <p className="text-sm text-[#4B5563] leading-relaxed">
+                    {encounterError}
+                  </p>
+                  <button
+                    onClick={() => initEncounter()}
+                    disabled={isCreatingEncounter}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#2D5A43] hover:bg-[#234735] text-white text-sm font-medium transition shadow-sm"
+                  >
+                    <RotateCw className={`w-4 h-4 ${isCreatingEncounter ? 'animate-spin' : ''}`} />
+                    {isHindi ? 'पुनः प्रयास करें / Retry' : 'Retry Connection'}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <Loader2 className="w-8 h-8 animate-spin text-[#2D5A43] mx-auto" />
+                  <p className="text-sm font-medium text-[#1F2937]">
+                    {isHindi ? 'क्लिनिकल साक्षात्कार लोड हो रहा है...' : 'Initializing clinical interview session...'}
+                  </p>
+                </>
+              )}
             </div>
           )
         )}
