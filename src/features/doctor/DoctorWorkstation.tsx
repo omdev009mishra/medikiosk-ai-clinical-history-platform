@@ -66,7 +66,7 @@ export const DoctorWorkstation: React.FC<DoctorWorkstationProps> = ({
   const [currentEncounter, setCurrentEncounter] = useState<ClinicalEncounter | null>(null);
   const [currentPatient, setCurrentPatient] = useState<Patient | null>(null);
   const [loading, setLoading] = useState(false);
-  const [activeTab, setActiveTab] = useState<'BRIEF' | 'SUMMARY' | 'VALIDATION' | 'HPI' | 'AYUSH' | 'DOCUMENTS' | 'TIMELINE'>('BRIEF');
+  const [activeTab, setActiveTab] = useState<'BRIEF' | 'SUMMARY' | 'VALIDATION' | 'HPI' | 'DOCUMENTS' | 'TIMELINE'>('BRIEF');
 
   // Phase 5 State
   const [clinicalBrief, setClinicalBrief] = useState<ClinicalBrief | null>(null);
@@ -735,19 +735,6 @@ export const DoctorWorkstation: React.FC<DoctorWorkstationProps> = ({
                     <span>Structured HPI (SOCRATES)</span>
                   </button>
 
-                  {currentEncounter.mode === 'AYUSH' && (
-                    <button
-                      onClick={() => setActiveTab('AYUSH')}
-                      className={`px-3.5 py-2 rounded-xl transition-all flex items-center gap-1.5 shrink-0 cursor-pointer ${
-                        activeTab === 'AYUSH'
-                          ? 'bg-amber-600 text-white shadow-xs'
-                          : 'text-amber-800 hover:bg-amber-100'
-                      }`}
-                    >
-                      <span>🌿 Dashavidha Pariksha</span>
-                    </button>
-                  )}
-
                   <button
                     onClick={() => setActiveTab('DOCUMENTS')}
                     className={`px-3.5 py-2 rounded-xl transition-all flex items-center gap-1.5 shrink-0 cursor-pointer ${
@@ -1222,27 +1209,6 @@ export const DoctorWorkstation: React.FC<DoctorWorkstationProps> = ({
                         </div>
                       </div>
 
-                      {/* AYUSH Dashavidha Summary if present */}
-                      {currentEncounter.summary.sections.ayushHistory && (
-                        <div className="p-4 rounded-xl bg-amber-50/70 border border-amber-200">
-                          <label className="block text-xs font-black text-amber-900 uppercase tracking-wider mb-1">
-                            🌿 AYUSH &bull; Dashavidha Pariksha &amp; Ahara-Vihara Synthesis
-                          </label>
-                          {isEditingSummary ? (
-                            <textarea
-                              value={editedSections.ayushHistory || ''}
-                              onChange={(e) => setEditedSections({ ...editedSections, ayushHistory: e.target.value })}
-                              rows={3}
-                              className="w-full p-2.5 rounded-lg border border-amber-300 text-xs bg-white focus:border-amber-600 focus:outline-hidden"
-                            />
-                          ) : (
-                            <p className="text-xs text-amber-950 leading-relaxed font-medium">
-                              {currentEncounter.summary.sections.ayushHistory}
-                            </p>
-                          )}
-                        </div>
-                      )}
-
                       {/* Prior Investigations & OCR Lab Findings */}
                       <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
                         <label className="block text-xs font-black text-slate-700 uppercase tracking-wider mb-1">
@@ -1603,56 +1569,6 @@ export const DoctorWorkstation: React.FC<DoctorWorkstationProps> = ({
                       ))}
                     </div>
                   </div>
-                </div>
-              )}
-
-              {/* TAB 3: AYUSH Dashavidha Pariksha */}
-              {activeTab === 'AYUSH' && currentEncounter.history.ayushHistory && (
-                <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-xs space-y-4">
-                  <h4 className="font-bold text-amber-900 text-sm border-b border-amber-100 pb-3 flex items-center gap-2">
-                    <span>🌿 Dashavidha Pariksha &bull; Ayurvedic Clinical Assessment</span>
-                  </h4>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3 text-xs">
-                    <div className="p-3 bg-amber-50/50 rounded-xl border border-amber-200">
-                      <span className="font-bold text-amber-800 block uppercase text-[10px]">1. Prakriti (Constitution)</span>
-                      <span className="font-bold text-slate-900 text-sm">{currentEncounter.history.ayushHistory.prakriti || 'Vata-Pitta'}</span>
-                    </div>
-
-                    <div className="p-3 bg-amber-50/50 rounded-xl border border-amber-200">
-                      <span className="font-bold text-amber-800 block uppercase text-[10px]">2. Vikriti (Pathology)</span>
-                      <span className="font-bold text-slate-900 text-sm">{currentEncounter.history.ayushHistory.vikriti || 'Pitta-Vata Vriddhi'}</span>
-                    </div>
-
-                    <div className="p-3 bg-amber-50/50 rounded-xl border border-amber-200">
-                      <span className="font-bold text-amber-800 block uppercase text-[10px]">3. Agni (Digestive Fire)</span>
-                      <span className="font-bold text-slate-900 text-sm">{currentEncounter.history.ayushHistory.agni || 'Vishamagni (Irregular)'}</span>
-                    </div>
-
-                    <div className="p-3 bg-amber-50/50 rounded-xl border border-amber-200">
-                      <span className="font-bold text-amber-800 block uppercase text-[10px]">4. Koshtha (Bowel Habit)</span>
-                      <span className="font-bold text-slate-900 text-sm">{currentEncounter.history.ayushHistory.koshtha || 'Krura Koshtha (Constipated)'}</span>
-                    </div>
-
-                    <div className="p-3 bg-amber-50/50 rounded-xl border border-amber-200">
-                      <span className="font-bold text-amber-800 block uppercase text-[10px]">5. Sara &bull; Tissue Essence</span>
-                      <span className="font-bold text-slate-900 text-sm">{currentEncounter.history.ayushHistory.sara || 'Madhyama Sara'}</span>
-                    </div>
-
-                    <div className="p-3 bg-amber-50/50 rounded-xl border border-amber-200">
-                      <span className="font-bold text-amber-800 block uppercase text-[10px]">6. Sattva (Mental Temperament)</span>
-                      <span className="font-bold text-slate-900 text-sm">{currentEncounter.history.ayushHistory.sattva || 'Pravara (Strong)'}</span>
-                    </div>
-                  </div>
-
-                  {currentEncounter.history.ayushHistory.aharaVihara && (
-                    <div className="p-3.5 bg-amber-50/30 rounded-xl border border-amber-200 text-xs space-y-1">
-                      <span className="font-bold text-amber-900 block uppercase text-[10px] mb-1">Ahara-Vihara (Lifestyle &amp; Diet)</span>
-                      <p className="text-slate-700"><b>Diet Preference:</b> {currentEncounter.history.ayushHistory.aharaVihara.dietPreference}</p>
-                      <p className="text-slate-700"><b>Sleep Pattern:</b> {currentEncounter.history.ayushHistory.aharaVihara.sleepPattern}</p>
-                      <p className="text-slate-700"><b>Stress / Lifestyle:</b> {currentEncounter.history.ayushHistory.aharaVihara.stressLevel}</p>
-                    </div>
-                  )}
                 </div>
               )}
 
