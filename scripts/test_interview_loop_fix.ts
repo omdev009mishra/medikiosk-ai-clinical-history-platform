@@ -18,6 +18,10 @@ test('PHASE 1 ANTI-LOOP VERIFICATION: Pain progression variations', async (t) =>
     { input: 'दर्द कम हो रहा है', expectedSubstring: 'improving', desc: 'Hindi improving' },
     { input: 'बढ़ रहा है', expectedSubstring: 'worsening', desc: 'Hindi worsening' },
     { input: 'वैसा ही है', expectedSubstring: 'unchanged', desc: 'Hindi unchanged' },
+    { input: 'कम हो रही है', expectedSubstring: 'improving', desc: 'Hindi feminine improving' },
+    { input: 'बढ़ रही है', expectedSubstring: 'worsening', desc: 'Hindi feminine worsening' },
+    { input: 'वैसी ही है', expectedSubstring: 'unchanged', desc: 'Hindi feminine unchanged' },
+    { input: 'तकलीफ बढ़ रही है', expectedSubstring: 'worsening', desc: 'Hindi feminine symptom worsening' },
   ];
 
   for (const v of variations) {

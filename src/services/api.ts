@@ -12,7 +12,7 @@ import {
 // Set VITE_API_BASE_URL to the backend origin when the frontend is hosted separately.
 // Leave it unset for the combined Express + Vite Docker deployment.
 function resolveApiBase(): string {
-  let origin = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  let origin = ((typeof import.meta !== 'undefined' && import.meta?.env?.VITE_API_BASE_URL) || '').trim().replace(/\/+$/, '');
   if (!origin) return '/api';
   // In HTTPS contexts, ensure remote backend endpoints upgrade to https:// to prevent mixed-content blocking
   if (typeof window !== 'undefined' && window.location.protocol === 'https:') {

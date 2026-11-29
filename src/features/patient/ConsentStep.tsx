@@ -19,6 +19,7 @@ import {
   startSingleTurnVoiceRecognition,
   SingleTurnVoiceHandle,
 } from '../../services/bharatVoiceBridge';
+import { preAuthorizeMicrophoneAndAudio } from '../../services/sharedAudioSession';
 
 interface ConsentStepProps {
   language: LanguageCode;
@@ -117,6 +118,15 @@ export const ConsentStep: React.FC<ConsentStepProps> = ({
     });
   };
 
+  const handleGrantAndProceed = async () => {
+    try {
+      await preAuthorizeMicrophoneAndAudio();
+    } catch (e) {
+      console.warn('[ConsentStep] Audio pre-authorization error:', e);
+    }
+    onConsentGranted();
+  };
+
   const handleEvaluateConsent = async (rawTranscript: string) => {
     const trimmed = (rawTranscript || '').trim();
     setConsentTranscript(trimmed);
@@ -166,7 +176,7 @@ export const ConsentStep: React.FC<ConsentStepProps> = ({
           status: 'GRANTED',
           message: isHindi ? 'सहमति दर्ज की गई। आगे बढ़ रहे हैं...' : 'Consent granted. Proceeding...',
         });
-        onConsentGranted();
+        await handleGrantAndProceed();
       } else if (resolvedStatus === 'REVOKED') {
         setConsentFeedback({
           status: 'REVOKED',
@@ -474,7 +484,7 @@ export const ConsentStep: React.FC<ConsentStepProps> = ({
         {/* Primary Agreement Button */}
         <button
           type="button"
-          onClick={onConsentGranted}
+          onClick={handleGrantAndProceed}
           className="w-full py-4 px-6 bg-teal-700 hover:bg-teal-800 active:bg-teal-900 text-white font-extrabold text-base rounded-2xl shadow-md shadow-teal-700/20 transition-all flex items-center justify-center gap-2 cursor-pointer transform active:scale-98"
         >
           <span>{isHindi ? 'मैं सहमति देता/देती हूँ • आगे बढ़ें' : 'I Agree & Continue'}</span>

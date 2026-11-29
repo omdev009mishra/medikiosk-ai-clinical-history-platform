@@ -209,8 +209,8 @@ VOICE & CLINICAL PERSONA:
 
       // Send initial opening prompt to prompt Gemini to greet the patient
       const greetingPrompt = this.language === 'hi'
-        ? 'Namaste! Patient has entered the kiosk. Give a warm, reassuring 1-sentence Hindi greeting: "नमस्ते! मेडीकियोस्क में आपका स्वागत है। डॉक्टर से मिलने से पहले मैं आपकी थोड़ी मदद करने के लिए यहाँ हूँ। आज आपको क्या परेशानी या तकलीफ महसूस हो रही है?"'
-        : 'Hello! Patient has entered the kiosk. Give a warm, reassuring 1-sentence greeting: "Hello! Welcome to MediKiosk. I\'m here to help share your health concerns with the doctor. What brings you to the hospital today?"';
+        ? 'Namaste! Patient has entered the kiosk. Give this exact warm, reassuring Hindi greeting: "नमस्ते! आपका स्वागत है। मैं आपकी परेशानी को समझने के लिए आपसे कुछ सवाल पूछूँगा। आप आराम से अपनी भाषा में बताइए। सबसे पहले बताइए, आज आपको क्या परेशानी हो रही है?"'
+        : 'Hello! Patient has entered the kiosk. Give this exact warm, reassuring greeting: "Hello! Welcome to MediKiosk. I will ask you a few questions to understand your health concern. Please answer comfortably in your own language. First, tell me what is troubling you today?"';
 
       this.session.sendClientContent({
         turns: [{ role: 'user', parts: [{ text: greetingPrompt }] }],
@@ -237,8 +237,8 @@ VOICE & CLINICAL PERSONA:
   private async sendFallbackGreeting(): Promise<void> {
     try {
       const greetingText = this.language === 'hi'
-        ? 'नमस्ते! मेडीकियोस्क में आपका स्वागत है। डॉक्टर से मिलने से पहले मैं आपकी थोड़ी मदद करने के लिए यहाँ हूँ। चिंता मत कीजिए—हम आराम से एक-एक कदम आगे बढ़ेंगे। आज आपको क्या परेशानी या तकलीफ महसूस हो रही है?'
-        : "Hello! Welcome to MediKiosk. I'm here to help share your health concerns with the doctor. Don't worry—we will go step by step. What brings you to the hospital today?";
+        ? 'नमस्ते! आपका स्वागत है। मैं आपकी परेशानी को समझने के लिए आपसे कुछ सवाल पूछूँगा। आप आराम से अपनी भाषा में बताइए। सबसे पहले बताइए, आज आपको क्या परेशानी हो रही है?'
+        : "Hello! Welcome to MediKiosk. I will ask you a few questions to understand your health concern. Please answer comfortably in your own language. First, tell me what is troubling you today?";
 
       console.log(`[LiveVoiceSession] Sending initial fallback greeting: "${greetingText}"`);
       await this.recordTurn('ASSISTANT', greetingText);

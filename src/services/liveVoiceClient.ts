@@ -60,6 +60,8 @@ export interface LiveVoiceCallbacks {
   onProviderChange?: (provider: 'gemini-live' | 'fallback') => void;
 }
 
+import { getCachedMicrophoneStream } from './sharedAudioSession';
+
 export class StreamingAudioPlayer {
   private audioCtx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
@@ -602,19 +604,21 @@ export class LiveVoiceClient {
    * Continuous 16kHz linear PCM microphone capture with Acoustic Echo Gated Barge-In
    */
   private async startMicrophoneCapture(): Promise<void> {
-    let stream: MediaStream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          sampleRate: 16000,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-    } catch (err: any) {
-      throw new Error(`Microphone permission denied or unavailable: ${err.message || err}`);
+    let stream: MediaStream | null = getCachedMicrophoneStream();
+    if (!stream || !stream.active) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            channelCount: 1,
+            sampleRate: 16000,
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+      } catch (err: any) {
+        throw new Error(`Microphone permission denied or unavailable: ${err.message || err}`);
+      }
     }
 
     this.micStream = stream;

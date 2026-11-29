@@ -234,8 +234,8 @@ const SYMPTOM_CATALOG: SymptomPattern[] = [
     patterns: [
       /\bchest\s*(?:mein|me|main|par|pe)?\s*(?:pain|dard|ache|tightness|pressure|heaviness|heavy|discomfort)\b/i,
       /\b(?:pain|dard)\s*(?:in|mein|me|main)\s*(?:my\s+)?chest\b/i,
-      /(छाती\s*में\s*दर्द|सीने\s*में\s*दर्द|सीने\s*में\s*भारीपन|छाती\s*में\s*जकड़न)/u,
-      /\b(seene|chhati|chati)\s*(?:mein|me|main|par|pe)\s*(?:dard|pain|bharipan|heavy|dabav|jakdan)\b/i,
+      /(?:छाती|सीने)\s*(?:में|pe|पर)?\s*(?:काफी\s*|बहुत\s*)?(?:तेज\s*|असहनीय\s*|हल्का\s*|तीव्र\s*)?(?:दर्द|भारीपन|जकड़न|दबाव)/u,
+      /\b(seene|chhati|chati)\s*(?:mein|me|main|par|pe)\s*(?:kafi\s*|bahut\s*)?(?:tez\s*|severe\s*)?(?:dard|pain|bharipan|heavy|dabav|jakdan)\b/i,
     ],
   },
   {
@@ -591,27 +591,27 @@ function extractProgression(text: string, lastAskedField?: string): string | und
   const raw = (text || '').trim();
   if (!raw) return undefined;
 
-  // 1. Worsening patterns
+  // 1. Worsening patterns (Masculine & Feminine forms e.g. बढ़ रहा है, बढ़ रही है, बढ़ती जा रही है)
   if (
-    /(\b(worse|worsening|getting\s*worse|worsened|increasing|aggravating|more\s*pain|hurts?\s*more|badh\s*raha|jyada\s*ho\s*raha|tej\s*ho\s*raha|worse\s*over\s*time)\b|(बढ़\s*रहा|बढ़ता|ज्यादा\s*हो\s*रहा|तेज\s*हो\s*रहा|और\s*दर्द|दर्द\s*बढ़|ज्यादा\s*तकलीफ))/iu.test(
+    /(\b(worse|worsening|getting\s*worse|worsened|increasing|aggravating|more\s*pain|hurts?\s*more|badh\s*rah[ia]|badht[ia]|jyada\s*ho\s*rah[ia]|tej\s*ho\s*rah[ia]|worse\s*over\s*time)\b|(बढ़\s*रह[ाीे]|बढ़त[ाीे]|ज्यादा\s*हो\s*रह[ाीे]|तेज\s*हो\s*रह[ाीे]|और\s*दर्द|दर्द\s*बढ़|ज्यादा\s*तकलीफ))/iu.test(
       raw
     )
   ) {
     return 'worsening';
   }
 
-  // 2. Improving patterns
+  // 2. Improving patterns (Masculine & Feminine forms e.g. कम हो रहा है, कम हो रही है, घट रही है)
   if (
-    /(\b(better|getting\s*better|improving|improved|reducing|reduced|relieved|subsiding|less\s*pain|aaram|kam\s*ho\s*raha|thoda\s*kam|sudhar|relief)\b|(कम\s*हो\s*रहा|सुधार|बेहतर|आराम|राहत|दर्द\s*कम))/iu.test(
+    /(\b(better|getting\s*better|improving|improved|reducing|reduced|relieved|subsiding|less\s*pain|aaram|kam\s*ho\s*rah[ia]|thoda\s*kam|ghat\s*rah[ia]|sudhar|relief)\b|(कम\s*हो\s*रह[ाीे]|कम\s*होत[ाीे]|घट\s*रह[ाीे]|सुधार|बेहतर|आराम|राहत|दर्द\s*कम))/iu.test(
       raw
     )
   ) {
     return 'improving';
   }
 
-  // 3. Unchanged / Same / Constant patterns
+  // 3. Unchanged / Same / Constant patterns (Masculine & Feminine forms e.g. वैसा ही है, वैसी ही है)
   if (
-    /(\b(same|staying\s*the\s*same|about\s*the\s*same|unchanged|constant|steady|no\s*change|neither|ek\s*jaisa|waisa\s*hi|equal|neither\s*better\s*nor\s*worse)\b|(वैसा\s*ही|एक\s*जैसा|लगातार|कोई\s*बदलाव\s*नहीं|समान))/iu.test(
+    /(\b(same|staying\s*the\s*same|about\s*the\s*same|unchanged|constant|steady|no\s*change|neither|ek\s*jais[aie]|wais[aie]\s*hi|equal|neither\s*better\s*nor\s*worse)\b|(वैस[ाीे]\s*ही|एक\s*जैस[ाीे]|लगातार|कोई\s*बदलाव\s*नहीं|समान))/iu.test(
       raw
     )
   ) {
@@ -1531,9 +1531,9 @@ export function processDeterministicTurn(params: {
           en: `I have noted your history of ${pmhList}. What main symptom or health concern brings you in today?`,
         })
       : pickText(lang, {
-          hi: 'कृपया बताएं कि आज आपको मुख्य रूप से क्या तकलीफ या लक्षण महसूस हो रहे हैं?',
-          hinglish: 'Please bataiye aaj aapko main kya health problem ya symptoms ho rahe hain?',
-          en: 'Could you please tell me the main symptom or health concern you are experiencing today?',
+          hi: 'नमस्ते! आपका स्वागत है। मैं आपकी परेशानी को समझने के लिए आपसे कुछ सवाल पूछूँगा। आप आराम से अपनी भाषा में बताइए। सबसे पहले बताइए, आज आपको क्या परेशानी हो रही है?',
+          hinglish: 'Namaste! Aapka swagat hai. Main aapki pareshani ko samajhne ke liye aapse kuch sawal poochunga. Aap aaram se apni bhasha mein bataiye. Sabse pehle bataiye, aaj aapko kya pareshani ho rahi hai?',
+          en: 'Hello! Welcome. I will ask you a few questions to understand your health concern. Please answer comfortably in your own language. First, tell me what is troubling you today?',
         });
 
     return {

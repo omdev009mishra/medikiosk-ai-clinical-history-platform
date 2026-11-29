@@ -37,6 +37,12 @@ import {
   SingleTurnVoiceHandle,
   VoiceCapabilities,
 } from '../../services/bharatVoiceBridge';
+import {
+  preAuthorizeMicrophoneAndAudio,
+  getCachedMicrophoneStream,
+  checkMicrophonePermissionStatus,
+  releaseSharedMicrophoneStream,
+} from '../../services/sharedAudioSession';
 import { LiveVoiceClient, LiveVoiceState, DetailedVoiceState } from '../../services/liveVoiceClient';
 import { VoiceComparisonModal } from './VoiceComparisonModal';
 import { OctoberCurrentQuestion } from './OctoberCurrentQuestion';
@@ -45,14 +51,23 @@ import { OctoberVoiceVisualizer } from './OctoberVoiceVisualizer';
 
 export type VoiceState =
   | 'idle'
-  | 'connecting'
+  | 'initializing'
+  | 'requesting_microphone_permission'
+  | 'ready'
+  | 'speaking'
   | 'listening'
   | 'patient-speaking'
-  | 'speaking'
   | 'processing'
-  | 'error'
+  | 'waiting_for_patient'
+  | 'reconnecting'
   | 'paused'
-  | 'completed';
+  | 'completed'
+  | 'error';
+
+export const OPENING_MESSAGE_HI =
+  'नमस्ते! आपका स्वागत है। मैं आपकी परेशानी को समझने के लिए आपसे कुछ सवाल पूछूँगा। आप आराम से अपनी भाषा में बताइए। सबसे पहले बताइए, आज आपको क्या परेशानी हो रही है?';
+export const OPENING_MESSAGE_EN =
+  'Hello! Welcome. I will ask you a few questions to understand your health concern. Please answer comfortably in your own language. First, tell me what is troubling you today?';
 
 export interface InterviewOption {
   id: string;
@@ -161,11 +176,20 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const partialAiTextRef = useRef<string>('');
   const isProcessingRef = useRef<boolean>(false);
+  const isSpeakingRef = useRef<boolean>(false);
+  const isListeningRef = useRef<boolean>(false);
   const conversationLockedRef = useRef<boolean>(false);
   const lastSubmittedTranscriptRef = useRef<string>('');
   const lastSubmittedTimeRef = useRef<number>(0);
   const processPatientMessageRef = useRef<((msg: string, source: 'text' | 'voice') => Promise<void>) | null>(null);
   const singleTurnHandleRef = useRef<SingleTurnVoiceHandle | null>(null);
+  const speechRecognitionRef = useRef<any>(null);
+  const echoGuardTimerRef = useRef<any>(null);
+  const autoRestartTimerRef = useRef<any>(null);
+  const hasStartedVoiceLoopRef = useRef<boolean>(false);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const animFrameRef = useRef<number | null>(null);
 
   // Scroll to bottom when new messages arrive
   useEffect(() => {
@@ -378,13 +402,387 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
     }
   }, [encounter?.id, language, selectedVoiceLang, selectedVoice, speechSpeed, isHindi, onStateUpdated]);
 
-  // Initialize on mount
+  // Audio Analyser for live volume waveform
+  const initAudioAnalyser = useCallback((stream: MediaStream) => {
+    try {
+      if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+        try {
+          audioContextRef.current.close();
+        } catch {}
+      }
+      const AudioCtxClass = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioCtxClass) return;
+      const ctx = new AudioCtxClass();
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      const source = ctx.createMediaStreamSource(stream);
+      source.connect(analyser);
+
+      audioContextRef.current = ctx;
+      analyserRef.current = analyser;
+
+      const pcmData = new Uint8Array(analyser.frequencyBinCount);
+      const updateVolume = () => {
+        if (!analyserRef.current) return;
+        analyserRef.current.getByteFrequencyData(pcmData);
+        let sum = 0;
+        for (let i = 0; i < pcmData.length; i++) {
+          sum += pcmData[i];
+        }
+        const avg = sum / pcmData.length;
+        setLiveVolume(Math.min(1, avg / 128));
+        animFrameRef.current = requestAnimationFrame(updateVolume);
+      };
+      updateVolume();
+    } catch (e) {
+      console.warn('[InterviewStep] Audio analyser notice:', e);
+    }
+  }, []);
+
+  // Stop active microphone listening
+  const stopContinuousListening = useCallback((clearIntent: boolean = true) => {
+    if (clearIntent) {
+      isListeningRef.current = false;
+    }
+    if (autoRestartTimerRef.current) {
+      clearTimeout(autoRestartTimerRef.current);
+      autoRestartTimerRef.current = null;
+    }
+    if (speechRecognitionRef.current) {
+      try {
+        speechRecognitionRef.current.abort();
+      } catch {}
+      speechRecognitionRef.current = null;
+    }
+  }, []);
+
+  // Instant Barge-In (Patient interrupts assistant by speaking or tapping mic)
+  const handleBargeIn = useCallback(() => {
+    console.log('[InterviewStep] Instant barge-in triggered: halting speech and listening to patient');
+    SpeechService.stopSpeaking();
+    if (liveVoiceClientRef.current) {
+      liveVoiceClientRef.current.handleBargeIn();
+    }
+    if (echoGuardTimerRef.current) {
+      clearTimeout(echoGuardTimerRef.current);
+      echoGuardTimerRef.current = null;
+    }
+    isSpeakingRef.current = false;
+    setVoiceState('patient-speaking');
+    setDetailedState('INTERRUPTED');
+    setSpeechNotice(isHindi ? '⚡ आपने बीच में टोक दिया — आप बोल सकते हैं' : '⚡ Interrupted — listening to you now');
+    startContinuousListening();
+  }, [isHindi]);
+
+  // Speak AI assistant message with automatic echo-guard and hands-free turn transition
+  const speakAssistantMessage = useCallback(
+    (text: string, onEnd?: () => void) => {
+      if (!text || isSpeakerMuted) {
+        onEnd?.();
+        return;
+      }
+
+      // 1. Immediately pause microphone listening to prevent acoustic feedback / self-interruption
+      stopContinuousListening(false);
+      if (echoGuardTimerRef.current) {
+        clearTimeout(echoGuardTimerRef.current);
+        echoGuardTimerRef.current = null;
+      }
+
+      isSpeakingRef.current = true;
+      setVoiceState('speaking');
+      setDetailedState('MEDIKIOSK_SPEAKING');
+      setSpeechNotice(
+        isHindi
+          ? 'बोल रहे हैं... (रोकने के लिए टोकें या माइक दबाएं)'
+          : 'Speaking... (speak anytime to interrupt)'
+      );
+
+      const langParam = selectedVoiceLang === 'auto' ? language : selectedVoiceLang;
+
+      SpeechService.speak(
+        text,
+        langParam === 'hi' ? 'hi' : 'en',
+        () => {
+          isSpeakingRef.current = false;
+
+          if (conversationLockedRef.current || emergencyData?.detected || isCompleted) {
+            return;
+          }
+
+          // Phase 4: Echo-guard delay (250ms) to ensure speaker audio fully clears the room
+          echoGuardTimerRef.current = setTimeout(() => {
+            if (!isSpeakingRef.current && !isProcessingRef.current && !conversationLockedRef.current) {
+              onEnd?.();
+            }
+          }, 250);
+        },
+        selectedVoice
+      );
+    },
+    [
+      isSpeakerMuted,
+      isHindi,
+      selectedVoiceLang,
+      language,
+      selectedVoice,
+      emergencyData?.detected,
+      isCompleted,
+      stopContinuousListening,
+    ]
+  );
+
+  // Activate continuous hands-free microphone listening
+  const startContinuousListening = useCallback(() => {
+    if (
+      isSpeakingRef.current ||
+      isProcessingRef.current ||
+      conversationLockedRef.current ||
+      isMuted ||
+      isCompleted ||
+      emergencyData?.detected
+    ) {
+      return;
+    }
+
+    if (autoRestartTimerRef.current) {
+      clearTimeout(autoRestartTimerRef.current);
+      autoRestartTimerRef.current = null;
+    }
+
+    if (speechRecognitionRef.current) {
+      try {
+        speechRecognitionRef.current.abort();
+      } catch {}
+      speechRecognitionRef.current = null;
+    }
+
+    isListeningRef.current = true;
+    setVoiceState('listening');
+    setDetailedState('MIC_ACTIVE');
+    setSpeechNotice(
+      isHindi ? 'आपकी बात सुन रहे हैं... स्वाभाविक रूप से बोलें' : 'Listening to you... Speak naturally'
+    );
+
+    if (!SpeechService.isRecognitionSupported()) {
+      setShowTextInput(true);
+      return;
+    }
+
+    const SpeechRecognition =
+      (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SpeechRecognition) return;
+
+    const langParam = selectedVoiceLang === 'auto' ? language : selectedVoiceLang;
+    const rec = new SpeechRecognition();
+    rec.continuous = false;
+    rec.interimResults = true;
+    rec.lang = langParam === 'hi' ? 'hi-IN' : 'en-IN';
+
+    let turnTranscript = '';
+    let hasFinalizedThisTurn = false;
+
+    rec.onstart = () => {
+      if (!isSpeakingRef.current && !isProcessingRef.current) {
+        setVoiceState('listening');
+      }
+    };
+
+    rec.onspeechstart = () => {
+      if (!isSpeakingRef.current && !isProcessingRef.current) {
+        setVoiceState('patient-speaking');
+        setDetailedState('SPEECH_DETECTED');
+        setSpeechNotice(isHindi ? 'आपकी आवाज सुन रहे हैं...' : 'Hearing you speak...');
+      }
+    };
+
+    rec.onresult = (event: any) => {
+      if (isSpeakingRef.current) {
+        handleBargeIn();
+      }
+
+      let interim = '';
+      let finalChunk = '';
+
+      for (let i = event.resultIndex; i < event.results.length; ++i) {
+        const transcriptChunk = event.results[i][0]?.transcript || '';
+        if (event.results[i].isFinal) {
+          finalChunk += transcriptChunk;
+        } else {
+          interim += transcriptChunk;
+        }
+      }
+
+      if (interim.trim()) {
+        turnTranscript = interim.trim();
+        setVoiceState('patient-speaking');
+        setDetailedState('SPEECH_DETECTED');
+        setSpeechNotice(interim.trim());
+      }
+
+      if (finalChunk.trim() && !hasFinalizedThisTurn) {
+        hasFinalizedThisTurn = true;
+        turnTranscript = finalChunk.trim();
+        console.log('[SPEECH] Final transcript detected:', turnTranscript);
+        stopContinuousListening(false);
+        processPatientMessageRef.current?.(turnTranscript, 'voice');
+      }
+    };
+
+    rec.onerror = (event: any) => {
+      const err = event?.error;
+      console.log('[SPEECH] Recognition notice:', err);
+
+      if (err === 'no-speech') {
+        // Normal silence — patient thinking or pausing
+        setVoiceState('listening');
+      } else if (err === 'not-allowed') {
+        isListeningRef.current = false;
+        setVoiceState('requesting_microphone_permission');
+        setDetailedState('MIC_PERMISSION_REQUESTED');
+        setSpeechNotice(
+          isHindi
+            ? 'माइक की अनुमति नहीं मिली। बातचीत शुरू करने के लिए माइक चालू करें।'
+            : 'Microphone access required. Please enable microphone to begin.'
+        );
+      } else if (err === 'aborted') {
+        // Normal when stopped programmatically
+      } else {
+        setSpeechNotice(typeof err === 'string' ? err : 'Voice recognition event: ' + (err || 'unknown'));
+      }
+    };
+
+    rec.onend = () => {
+      speechRecognitionRef.current = null;
+
+      if (!hasFinalizedThisTurn && turnTranscript.trim() && !isProcessingRef.current && !isSpeakingRef.current) {
+        hasFinalizedThisTurn = true;
+        stopContinuousListening(false);
+        processPatientMessageRef.current?.(turnTranscript.trim(), 'voice');
+        return;
+      }
+
+      // Automatically restart listening between turns so mic stays continuously active
+      if (
+        isListeningRef.current &&
+        !isSpeakingRef.current &&
+        !isProcessingRef.current &&
+        !conversationLockedRef.current &&
+        !isCompleted &&
+        !emergencyData?.detected
+      ) {
+        autoRestartTimerRef.current = setTimeout(() => {
+          startContinuousListening();
+        }, 150);
+      }
+    };
+
+    speechRecognitionRef.current = rec;
+
+    try {
+      rec.start();
+    } catch (err) {
+      console.warn('[SPEECH] Failed to start recognition:', err);
+      if (isListeningRef.current && !isSpeakingRef.current && !isProcessingRef.current) {
+        autoRestartTimerRef.current = setTimeout(() => {
+          startContinuousListening();
+        }, 300);
+      }
+    }
+  }, [
+    isMuted,
+    isCompleted,
+    emergencyData?.detected,
+    selectedVoiceLang,
+    language,
+    isHindi,
+    handleBargeIn,
+    stopContinuousListening,
+  ]);
+
+  // One-time manual activation if browser autoplay or mic permission was blocked
+  const handleStartHandsFreeVoice = async () => {
+    try {
+      setSpeechNotice(isHindi ? 'माइक चालू किया जा रहा है...' : 'Activating microphone...');
+      const { microphoneGranted, stream } = await preAuthorizeMicrophoneAndAudio();
+      if (!microphoneGranted) {
+        setVoiceState('requesting_microphone_permission');
+        setSpeechNotice(
+          isHindi
+            ? 'कृपया ब्राउज़र में माइक की अनुमति दें।'
+            : 'Please allow microphone access in your browser.'
+        );
+        return;
+      }
+
+      if (stream) {
+        initAudioAnalyser(stream);
+      }
+
+      const openingMsg = isHindi ? OPENING_MESSAGE_HI : OPENING_MESSAGE_EN;
+      const currentMsg = currentQuestionStr || openingMsg;
+
+      speakAssistantMessage(currentMsg, () => {
+        startContinuousListening();
+      });
+    } catch (err: any) {
+      console.error('[InterviewStep] handleStartHandsFreeVoice error:', err);
+      setVoiceState('error');
+      setSpeechNotice(err.message || 'Failed to initialize microphone');
+    }
+  };
+
+  // Initialize hands-free voice loop on mount
   useEffect(() => {
-    if (encounter?.id) {
-      initLiveVoiceSession();
+    if (!encounter?.id || hasStartedVoiceLoopRef.current) return;
+    hasStartedVoiceLoopRef.current = true;
+
+    const openingMsg = isHindi ? OPENING_MESSAGE_HI : OPENING_MESSAGE_EN;
+
+    // Initialize conversation message if empty
+    if (messages.length === 0) {
+      setMessages([
+        { role: 'ASSISTANT', content: openingMsg, timestamp: new Date().toISOString() },
+      ]);
+      setCurrentQuestionStr(openingMsg);
+    }
+
+    const cachedStream = getCachedMicrophoneStream();
+    const isStreamLive = Boolean(cachedStream && cachedStream.active);
+
+    if (isStreamLive && cachedStream) {
+      initAudioAnalyser(cachedStream);
+      console.log('[InterviewStep] Pre-authorized mic stream detected. Automatically speaking opening question hands-free.');
+      speakAssistantMessage(openingMsg, () => {
+        startContinuousListening();
+      });
+    } else {
+      checkMicrophonePermissionStatus().then((status) => {
+        if (status === 'granted') {
+          preAuthorizeMicrophoneAndAudio().then((res) => {
+            if (res.stream) initAudioAnalyser(res.stream);
+            speakAssistantMessage(openingMsg, () => {
+              startContinuousListening();
+            });
+          });
+        } else {
+          setVoiceState('requesting_microphone_permission');
+          setDetailedState('MIC_PERMISSION_REQUESTED');
+        }
+      });
     }
 
     return () => {
+      stopContinuousListening(true);
+      SpeechService.stopSpeaking();
+      if (echoGuardTimerRef.current) clearTimeout(echoGuardTimerRef.current);
+      if (autoRestartTimerRef.current) clearTimeout(autoRestartTimerRef.current);
+      if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+      if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+        try {
+          audioContextRef.current.close();
+        } catch {}
+      }
       singleTurnHandleRef.current?.abort();
       singleTurnHandleRef.current = null;
       if (liveVoiceClientRef.current) {
@@ -392,7 +790,14 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
         liveVoiceClientRef.current = null;
       }
     };
-  }, [encounter?.id, initLiveVoiceSession]);
+  }, [
+    encounter?.id,
+    isHindi,
+    speakAssistantMessage,
+    startContinuousListening,
+    stopContinuousListening,
+    initAudioAnalyser,
+  ]);
 
   // Detect browser voice capabilities & fetch Build for Bharat status + demo scenarios
   useEffect(() => {
@@ -437,108 +842,67 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
     }
   }, [providerType, voiceCaps.speechRecognition]);
 
-  // Trigger single-turn browser Web Speech recognition (used in fallback mode)
-  const startFallbackVoiceTurn = () => {
-    if (isSingleTurnListening) {
-      singleTurnHandleRef.current?.stop();
-      setIsSingleTurnListening(false);
-      setVoiceState('listening');
-      return;
-    }
-
-    if (!voiceCaps.speechRecognition) {
-      setShowTextInput(true);
-      setSpeechNotice('Browser voice input is unavailable in this browser.');
-      return;
-    }
-
-    const langParam = selectedVoiceLang === 'auto' ? language : selectedVoiceLang;
-    setIsSingleTurnListening(true);
-    setVoiceState('patient-speaking');
-    setSpeechNotice(isHindi ? '🎤 बोलिए... सुन रहे हैं' : '🎤 Listening... Speak your answer now');
-
-    const handle = startSingleTurnVoiceRecognition(
-      langParam,
-      (interim) => {
-        setSpeechNotice(interim);
-      },
-      (finalTranscript) => {
-        setIsSingleTurnListening(false);
-        singleTurnHandleRef.current = null;
-        processPatientMessageRef.current?.(finalTranscript, 'voice');
-      },
-      (errMsg) => {
-        setIsSingleTurnListening(false);
-        singleTurnHandleRef.current = null;
-        setVoiceState('listening');
-        setShowTextInput(true);
-        setSpeechNotice(errMsg || 'Browser voice input is unavailable in this browser.');
-      }
-    );
-
-    if (!handle) {
-      setIsSingleTurnListening(false);
-      setVoiceState('listening');
-      setShowTextInput(true);
-    } else {
-      singleTurnHandleRef.current = handle;
-    }
-  };
-
   // Toggle between Live Voice and Demo Mode in 1 click
   const handleToggleOperatingMode = () => {
     setOperatingMode((prev) => {
       const next = prev === 'live' ? 'demo' : 'live';
       if (next === 'demo') {
+        stopContinuousListening(true);
         singleTurnHandleRef.current?.abort();
         singleTurnHandleRef.current = null;
         setIsSingleTurnListening(false);
         setSpeechNotice('Demo mode is active. Responses are simulated.');
       } else {
         setSpeechNotice(isHindi ? 'लाइव वॉइस मोड सक्रिय' : 'Live Voice mode active');
+        startContinuousListening();
       }
       return next;
     });
   };
 
   // Handle Primary Microphone Button:
-  // - If providerType === 'fallback': run single-turn browser voice recognition (or text fallback)
-  // - If MediKiosk is speaking: trigger immediate barge-in!
-  // - If error: reconnect
-  // - If listening: reassure user mic is active (NEVER accidentally mute!)
+  // - If speaking: trigger immediate barge-in!
+  // - If requesting permission: request permission & start hands-free
+  // - If listening: pause listening
+  // - If paused: resume continuous listening
+  // - If error: retry connection
   const handleMicButtonClick = () => {
-    if (providerType === 'fallback') {
-      startFallbackVoiceTurn();
-      return;
-    }
-
-    if (!liveVoiceClientRef.current) {
-      initLiveVoiceSession();
-      return;
-    }
-
     if (voiceState === 'speaking') {
       // Instant Barge-In
-      liveVoiceClientRef.current.handleBargeIn();
+      handleBargeIn();
+    } else if (voiceState === 'requesting_microphone_permission') {
+      handleStartHandsFreeVoice();
     } else if (voiceState === 'error') {
-      initLiveVoiceSession();
+      handleStartHandsFreeVoice();
+    } else if (voiceState === 'paused') {
+      // Resume listening
+      startContinuousListening();
+      setSpeechNotice(isHindi ? '🎤 माइक सक्रिय है, अपनी परेशानी बताएं' : '🎤 Microphone active — speak freely');
+    } else if (voiceState === 'listening' || voiceState === 'patient-speaking') {
+      // Pause listening
+      stopContinuousListening(true);
+      setVoiceState('paused');
+      setSpeechNotice(isHindi ? '⏸️ माइक रोका गया है (शुरू करने के लिए फिर दबाएं)' : '⏸️ Microphone paused (tap to resume)');
     } else if (isMuted) {
-      // Unmute if muted
       setIsMuted(false);
-      liveVoiceClientRef.current.setMuted(false);
+      startContinuousListening();
       setSpeechNotice(isHindi ? '🎤 माइक्रोफ़ोन सक्रिय' : '🎤 Microphone active');
     } else {
-      // Keep mic actively listening
+      startContinuousListening();
       setSpeechNotice(isHindi ? '🎤 माइक सक्रिय है, अपनी परेशानी बताएं' : '🎤 Microphone active — speak freely');
     }
   };
 
   // Dedicated Mute Toggle (Only triggered if user explicitly chooses privacy)
   const toggleMute = () => {
-    if (!liveVoiceClientRef.current) return;
     const next = !isMuted;
     setIsMuted(next);
-    liveVoiceClientRef.current.setMuted(next);
+    if (next) {
+      stopContinuousListening(true);
+      setVoiceState('paused');
+    } else {
+      startContinuousListening();
+    }
     setSpeechNotice(
       next
         ? isHindi ? '🔇 माइक्रोफ़ोन म्यूट किया गया' : '🔇 Microphone muted'
@@ -550,7 +914,9 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
   const toggleSpeakerMute = () => {
     const next = !isSpeakerMuted;
     setIsSpeakerMuted(next);
-    liveVoiceClientRef.current?.setSpeakerMuted(next);
+    if (next) {
+      SpeechService.stopSpeaking();
+    }
     setSpeechNotice(
       next
         ? isHindi ? '🔈 स्पीकर म्यूट किया गया' : '🔈 Speaker muted'
@@ -561,7 +927,6 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
   // Change Voice Persona
   const handleVoiceChange = (voice: string) => {
     setSelectedVoice(voice);
-    liveVoiceClientRef.current?.setVoiceName(voice);
     const friendlyName = voice.includes('Prabhat') ? 'Prabhat (Male)' : voice.includes('Swara') ? 'Swara (Hindi)' : 'Neerja (Female)';
     setSpeechNotice(
       isHindi ? `वॉयस बदली गई: ${friendlyName}` : `Voice changed to: ${friendlyName}`
@@ -571,7 +936,6 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
   // Change Speech Speed
   const handleSpeedChange = (speed: number) => {
     setSpeechSpeed(speed);
-    liveVoiceClientRef.current?.setSpeechSpeed(speed);
     setSpeechNotice(
       isHindi ? `बोलने की गति: ${speed}x` : `Speech pace: ${speed}x`
     );
@@ -583,12 +947,17 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
     setTestAudioPlaying(true);
     setSpeechNotice(isHindi ? '🔊 स्पीकर टेस्ट चल रहा है...' : '🔊 Testing speaker and audio output...');
     try {
-      await liveVoiceClientRef.current?.testSpeakerAndVoice();
+      SpeechService.speak(
+        isHindi
+          ? 'नमस्ते! मेडीकियोस्क ऑडियो स्पीकर सही ढंग से काम कर रहा है।'
+          : 'Hello! MediKiosk audio speaker output is functioning properly.',
+        isHindi ? 'hi' : 'en'
+      );
     } finally {
       setTimeout(() => {
         setTestAudioPlaying(false);
         setSpeechNotice(isHindi ? '✅ स्पीकर सही काम कर रहा है' : '✅ Speaker and audio verified');
-      }, 700);
+      }, 1500);
     }
   };
 
@@ -602,8 +971,8 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
       console.log('[VOICE] Final transcript received:', cleanMessage);
       console.log('[VOICE] Attempting unified message submission');
       console.log('[VOICE] isProcessing:', isProcessingRef.current);
-      console.log('[VOICE] isSpeaking:', voiceState === 'speaking');
-      console.log('[VOICE] isListening:', voiceState === 'listening');
+      console.log('[VOICE] isSpeaking:', isSpeakingRef.current);
+      console.log('[VOICE] isListening:', isListeningRef.current);
       console.log('[VOICE] conversationLocked:', conversationLockedRef.current);
     }
 
@@ -616,11 +985,11 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
       return;
     }
 
-    // Debounce duplicate utterances within 3 seconds
+    // Debounce duplicate utterances within 2.5 seconds
     const now = Date.now();
     if (
       lastSubmittedTranscriptRef.current === cleanMessage &&
-      now - lastSubmittedTimeRef.current < 3000
+      now - lastSubmittedTimeRef.current < 2500
     ) {
       console.log(`[${source.toUpperCase()}] Ignoring duplicate message within debounce window: "${cleanMessage}"`);
       return;
@@ -636,9 +1005,10 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
     // Acquire lock and transition state
     isProcessingRef.current = true;
     setSubmitting(true);
+    stopContinuousListening(false);
     setVoiceState('processing');
     setDetailedState('PROCESSING_MESSAGE');
-    setSpeechNotice(isHindi ? '🤔 समझ रहे हैं...' : '🤔 Understanding...');
+    setSpeechNotice(isHindi ? '🤔 सोच रहे हैं...' : '🤔 Thinking...');
 
     // Step 9: Add patient message ONCE to UI history
     setMessages((prev) => [
@@ -659,7 +1029,7 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
         wsState !== 'idle' &&
         wsState !== 'error' &&
         wsState !== 'connecting' &&
-        !(providerType === 'fallback' && source === 'voice');
+        !(providerType === 'fallback');
 
       if (canSendViaWs && wsClient) {
         wsClient.sendTextMessage(cleanMessage);
@@ -677,9 +1047,6 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
               ...prev,
               { role: 'ASSISTANT', content: aiMsg, timestamp: new Date().toISOString() },
             ]);
-            if (!isSpeakerMuted) {
-              SpeechService.speak(aiMsg, langParam === 'hi' ? 'hi' : 'en');
-            }
           }
 
           const rawOpts = res.data.aiResponse?.options || res.data.options || res.data.question?.options || [];
@@ -698,12 +1065,20 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
           } else {
             setCurrentOptions([]);
           }
+
+          // Emergency Detection Check
           if (res.data.interviewStatus === 'EMERGENCY' || res.data.isEmergency || res.data.emergencyAlert) {
             console.warn('[InterviewStep] Emergency detected in REST response:', res.data);
+            conversationLockedRef.current = true;
+            stopContinuousListening(true);
+            const alertMsg = aiMsg || (isHindi
+              ? 'आपके लक्षणों के आधार पर, हम तुरंत कैजुअल्टी चिकित्सा सहायता लेने की सलाह देते हैं। कृपया शांत रहें और कैजुअल्टी डेस्क पर जाएं।'
+              : 'Based on your symptoms, we advise prompt evaluation at the Casualty desk. Please remain calm.');
+
             setEmergencyData({
               detected: true,
               alert: res.data.emergencyAlert,
-              message: aiMsg,
+              message: alertMsg,
               staffNotified: false,
             });
             setVoiceState('completed');
@@ -713,27 +1088,57 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
                 ? 'कैजुअल्टी प्राथमिकता: कृपया शांत रहें और कैजुअल्टी डेस्क पर जाएं'
                 : 'Casualty referral noted — please proceed to the Casualty desk'
             );
-          } else if (
+
+            if (!isSpeakerMuted) {
+              SpeechService.speak(alertMsg, langParam === 'hi' ? 'hi' : 'en');
+            }
+            isProcessingRef.current = false;
+            setSubmitting(false);
+            return;
+          }
+
+          // Completion Check
+          if (
             res.data.interviewStatus === 'COMPLETED' ||
             res.data.status === 'COMPLETED' ||
             res.data.completionDetected
           ) {
+            console.log('[InterviewStep] Interview completed by clinical engine');
+            conversationLockedRef.current = true;
+            stopContinuousListening(true);
             setIsCompleted(true);
             setVoiceState('completed');
             setDetailedState('COMPLETED');
+            if (aiMsg && !isSpeakerMuted) {
+              SpeechService.speak(aiMsg, langParam === 'hi' ? 'hi' : 'en');
+            }
+            isProcessingRef.current = false;
+            setSubmitting(false);
+            return;
           }
+
+          // Automatically speak next question and resume continuous listening hands-free!
+          isProcessingRef.current = false;
+          setSubmitting(false);
+
+          if (aiMsg) {
+            speakAssistantMessage(aiMsg, () => {
+              startContinuousListening();
+            });
+          } else {
+            startContinuousListening();
+          }
+        } else {
+          isProcessingRef.current = false;
+          setSubmitting(false);
+          startContinuousListening();
         }
-        isProcessingRef.current = false;
-        setSubmitting(false);
-        setVoiceState('listening');
-        setDetailedState('MIC_ACTIVE');
       }
     } catch (error) {
       console.error('[VOICE CONVERSATION ERROR]', error);
       isProcessingRef.current = false;
       setSubmitting(false);
-      setVoiceState('listening');
-      setDetailedState('MIC_ACTIVE');
+      startContinuousListening();
     }
   };
 
@@ -973,8 +1378,8 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
     currentQuestionStr ||
     [...conversationList].reverse().find((m) => m.role === 'ASSISTANT')?.content ||
     (isHindi
-      ? 'नमस्ते! मेडीकियोस्क में आपका स्वागत है। आज आपको क्या परेशानी या लक्षण महसूस हो रहे हैं?'
-      : 'Hello! Welcome to MediKiosk. What symptoms or health concerns are you experiencing today?');
+      ? OPENING_MESSAGE_HI
+      : OPENING_MESSAGE_EN);
 
   const handleSkipQuestion = () => {
     const skipText = isHindi ? 'छोड़ें (Skip)' : 'Skip this question';
@@ -1223,6 +1628,33 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
         </div>
       ) : (
         <>
+          {/* Autoplay / Microphone Permission Block Prompt (Phase 6) */}
+          {voiceState === 'requesting_microphone_permission' && !isCompleted && !emergencyData?.detected && (
+            <div className="w-full bg-white rounded-3xl border border-[#8BA888]/40 p-6 sm:p-8 text-center space-y-4 shadow-sm animate-in fade-in duration-200">
+              <div className="w-14 h-14 rounded-full bg-[#F0F4EF] text-[#5B7558] flex items-center justify-center mx-auto">
+                <Mic className="w-7 h-7" />
+              </div>
+              <div className="space-y-1.5">
+                <h3 className="text-xl sm:text-2xl font-bold text-[#1F2922]">
+                  {isHindi ? 'बातचीत शुरू करने के लिए माइक चालू करें' : 'Enable Microphone to Begin Conversation'}
+                </h3>
+                <p className="text-xs sm:text-sm text-[#5B635E] max-w-md mx-auto">
+                  {isHindi
+                    ? 'मेडीकियोस्क आपसे बातचीत करके आपके लक्षणों को समझेगा। कृपया माइक की अनुमति दें और बातचीत शुरू करें।'
+                    : 'MediKiosk will speak and listen to understand your health concerns naturally. Please allow microphone access to proceed hands-free.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleStartHandsFreeVoice}
+                className="px-6 py-3.5 bg-[#5B7558] hover:bg-[#4a6048] text-white font-bold text-sm rounded-full shadow-md transition-all cursor-pointer inline-flex items-center gap-2 transform active:scale-95"
+              >
+                <Mic className="w-4 h-4" />
+                <span>{isHindi ? 'माइक चालू करें और बातचीत शुरू करें' : 'Enable Microphone & Start'}</span>
+              </button>
+            </div>
+          )}
+
           {/* October Restored Current Question Card (Newsreader Serif, #X Badge, Listen Replay, Rationale) */}
           {!isCompleted && (
             <OctoberCurrentQuestion
@@ -1238,7 +1670,7 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
                 (interviewState as any)?.reasonForQuestion
               }
               onSpeakQuestion={() => {
-                SpeechService.speak(activeQuestion, isHindi ? 'hi' : 'en');
+                speakAssistantMessage(activeQuestion, () => startContinuousListening());
               }}
               isLoading={submitting || voiceState === 'processing'}
               language={language}
@@ -1272,26 +1704,38 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
                 type="button"
                 onClick={handleMicButtonClick}
                 disabled={submitting}
-                title={voiceState === 'speaking' ? 'Tap to speak / interrupt' : 'Microphone is active'}
+                title={
+                  voiceState === 'speaking'
+                    ? (isHindi ? 'टोकने के लिए दबाएं' : 'Tap to interrupt')
+                    : voiceState === 'requesting_microphone_permission'
+                    ? (isHindi ? 'माइक चालू करें' : 'Enable microphone')
+                    : isMuted || voiceState === 'paused'
+                    ? (isHindi ? 'शुरू करने के लिए दबाएं' : 'Tap to resume')
+                    : (isHindi ? 'माइक चालू है — रोकने के लिए दबाएं' : 'Microphone active — tap to pause')
+                }
                 className={`w-24 h-24 sm:w-28 sm:h-28 rounded-full flex flex-col items-center justify-center text-white cursor-pointer select-none transition-all duration-300 shadow-md ${
-                  voiceState === 'connecting'
+                  voiceState === 'connecting' || voiceState === 'initializing'
                     ? 'bg-[#8E9790] animate-pulse'
+                    : voiceState === 'requesting_microphone_permission'
+                    ? 'bg-[#5B7558] animate-bounce ring-4 ring-[#8BA888]/40'
                     : voiceState === 'patient-speaking'
                     ? 'bg-[#5B7558] scale-105 shadow-[#5B7558]/30 ring-4 ring-[#8BA888]/40'
                     : voiceState === 'speaking'
                     ? 'bg-[#5B7558] shadow-[#5B7558]/30 ring-4 ring-[#8BA888]/40'
-                    : isMuted
-                    ? 'bg-rose-600 shadow-rose-600/30 ring-4 ring-rose-200'
+                    : voiceState === 'processing'
+                    ? 'bg-[#8E9790]'
+                    : voiceState === 'paused' || isMuted
+                    ? 'bg-amber-600 shadow-amber-600/30 ring-4 ring-amber-200'
                     : 'bg-[#8BA888] hover:bg-[#7A9977] ring-4 ring-[#8BA888]/20'
                 }`}
               >
-                {voiceState === 'connecting' ? (
+                {voiceState === 'connecting' || voiceState === 'initializing' || voiceState === 'processing' ? (
                   <Loader2 className="w-8 h-8 animate-spin text-white" />
                 ) : voiceState === 'patient-speaking' ? (
                   <Mic className="w-8 h-8 text-white animate-pulse" />
                 ) : voiceState === 'speaking' ? (
                   <Volume2 className="w-8 h-8 text-white animate-pulse" />
-                ) : isMuted ? (
+                ) : voiceState === 'paused' || isMuted ? (
                   <MicOff className="w-8 h-8 text-white" />
                 ) : (
                   <Mic className="w-8 h-8 text-white" />
@@ -1301,22 +1745,32 @@ export const InterviewStep: React.FC<InterviewStepProps> = ({
               {/* Status subtitle */}
               <div className="text-center mt-3 space-y-0.5">
                 <h3 className="text-base sm:text-lg font-bold text-[#1F2922]">
-                  {voiceState === 'connecting'
+                  {voiceState === 'connecting' || voiceState === 'initializing'
                     ? (isHindi ? 'कनेक्ट हो रहा है...' : 'Connecting to assistant...')
+                    : voiceState === 'requesting_microphone_permission'
+                    ? (isHindi ? 'माइक की अनुमति दें' : 'Enable Microphone')
                     : voiceState === 'patient-speaking'
-                    ? (isHindi ? 'आपकी बात सुन रहे हैं...' : 'Hearing you speak...')
+                    ? (isHindi ? 'आपकी आवाज सुन रहे हैं...' : 'Hearing you speak...')
                     : voiceState === 'speaking'
-                    ? (isHindi ? 'मेडीकियोस्क बोल रहा है...' : 'MediKiosk is speaking...')
+                    ? (isHindi ? 'बोल रहे हैं...' : 'Speaking...')
+                    : voiceState === 'processing'
+                    ? (isHindi ? 'सोच रहे हैं...' : 'Thinking...')
+                    : voiceState === 'paused'
+                    ? (isHindi ? 'माइक रुका हुआ है' : 'Microphone Paused')
                     : isMuted
                     ? (isHindi ? 'माइक म्यूट है' : 'Microphone Muted')
-                    : (isHindi ? 'माइक चालू है — स्वाभाविक रूप से बोलें' : 'Microphone active — speak naturally')}
+                    : (isHindi ? 'आपकी बात सुन रहे हैं...' : 'Listening to you...')}
                 </h3>
                 <p className="text-xs text-[#8E9790]">
                   {voiceState === 'speaking'
                     ? (isHindi ? 'टोकने के लिए कभी भी बोल सकते हैं' : 'Speak anytime to interrupt')
+                    : voiceState === 'requesting_microphone_permission'
+                    ? (isHindi ? 'ऊपर दिए गए बटन पर क्लिक करें' : 'Click the button above to begin')
+                    : voiceState === 'paused'
+                    ? (isHindi ? 'बातचीत जारी रखने के लिए बटन दबाएं' : 'Tap to resume conversation')
                     : isMuted
                     ? (isHindi ? 'अनम्यूट करने के लिए बटन दबाएं' : 'Click to unmute')
-                    : (isHindi ? 'बोलने के बाद थोड़ा रुकें या नीचे विकल्प चुनें' : 'Speak freely or select an option below')}
+                    : (isHindi ? 'स्वाभाविक रूप से बोलें — बटन दबाने की ज़रूरत नहीं है' : 'Speak naturally — hands-free')}
                 </p>
               </div>
             </div>
