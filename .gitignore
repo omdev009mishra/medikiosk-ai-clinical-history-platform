@@ -18,10 +18,15 @@ __pycache__/
 *$py.class
 
 # Scratch & Archives
-scratch/
+scratch/*
+!scratch/test_*.js
 *.zip
 
 # Local persistent data directory
 data/
+
+# Local certificates and tooling
+certs/
+.vercel/
 
 
