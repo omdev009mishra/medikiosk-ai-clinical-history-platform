@@ -159,25 +159,47 @@ MediKiosk leverages modern web technologies and cloud infrastructure.
 
 ## 🚀 Getting Started
 
+### Quick Start with Docker (Recommended for Evaluators)
+
+Run the full MediKiosk hospital intake stack locally using Docker Compose. **No paid API keys or cloud credentials required.**
+
+```bash
+# 1. Clone the repository
+git clone https://github.com/omdev009mishra/medikiosk-ai-clinical-history-platform.git
+cd medikiosk-ai-clinical-history-platform
+
+# 2. Launch with local hospital services (PostgreSQL + Faster-Whisper + PaddleOCR)
+docker compose --profile hospital up --build
+```
+
+Once started, open **[http://localhost:3000](http://localhost:3000)** in your browser:
+- **Patient Kiosk:** Select language (Hindi, English, Hinglish) and proceed with intake.
+- **Doctor Workstation:** Navigate to the Doctor tab or use Staff ID `DOC_AIIMS_001`.
+- **Zero-Key Offline Support:** Speech recognition and speech synthesis use local microservices or browser-native Web Speech API.
+
+---
+
+### Alternative: Local Node.js Development
+
 ### Prerequisites
 
 - Node.js
 - npm or yarn
 - Git
-- Google Gemini API key (if required by the configured application)
+- Google Gemini API key (optional, for Gemini Live full-duplex voice)
 
 ### Installation
 
 **1. Clone the repository**
 
 ```bash
-git clone <YOUR_REPOSITORY_URL>
+git clone https://github.com/omdev009mishra/medikiosk-ai-clinical-history-platform.git
 ```
 
 **2. Navigate to the project**
 
 ```bash
-cd medikiosk
+cd medikiosk-ai-clinical-history-platform
 ```
 
 **3. Install dependencies**
@@ -188,10 +210,10 @@ npm install
 
 **4. Configure environment variables**
 
-Create a `.env` file and add the required configuration.
+Create a `.env` file from the example template:
 
-```env
-GEMINI_API_KEY=your_gemini_api_key
+```bash
+cp .env.example .env
 ```
 
 **5. Run the application**
@@ -200,7 +222,7 @@ GEMINI_API_KEY=your_gemini_api_key
 npm run dev
 ```
 
-Open the local development URL displayed in your terminal.
+Open the local development URL displayed in your terminal (default: `http://localhost:3000`).
 
 *Commands may vary depending on the actual project configuration.*
 

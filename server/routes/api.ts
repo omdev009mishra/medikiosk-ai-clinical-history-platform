@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import { Router, Request, Response } from 'express';
 import { clinicalStore } from '../db/store';
 import { getNextQuestion, processAnswer, processClinicalTurn } from '../services/clinicalEngine';
@@ -61,10 +63,41 @@ apiRouter.get('/health', async (req: Request, res: Response) => {
 
 apiRouter.get('/ready', async (req: Request, res: Response) => {
   const dbHealth = await dbClient.checkHealth();
-  if (dbHealth.connected) {
-    res.status(200).json({ ready: true, status: 'ready', timestamp: new Date().toISOString() });
+  const isCloud = process.env.DEPLOYMENT_MODE === 'CLOUD' || process.env.DEPLOYMENT_MODE === 'CENTRAL_CLOUD';
+
+  // Verify whether local file-backed storage is genuinely usable (read/write accessible and store initialized)
+  const isFileStoreGenuinelyUsable = (): boolean => {
+    try {
+      const dataDir = process.env.DATA_DIR || path.join(process.cwd(), 'data');
+      if (!fs.existsSync(dataDir)) {
+        fs.mkdirSync(dataDir, { recursive: true });
+      }
+      fs.accessSync(dataDir, fs.constants.R_OK | fs.constants.W_OK);
+      return Array.isArray(clinicalStore.getAllPatients());
+    } catch {
+      return false;
+    }
+  };
+
+  // In cloud deployment, require active PostgreSQL connectivity.
+  // In local/hospital/standalone mode, allow verified file-backed storage as ready.
+  const isReady = dbHealth.connected || (!isCloud && dbHealth.provider === 'file_backed' && isFileStoreGenuinelyUsable());
+
+  if (isReady) {
+    res.status(200).json({
+      ready: true,
+      status: 'ready',
+      storage: dbHealth.provider,
+      degraded: !dbHealth.connected,
+      timestamp: new Date().toISOString(),
+    });
   } else {
-    res.status(503).json({ ready: false, status: 'initializing', timestamp: new Date().toISOString() });
+    res.status(503).json({
+      ready: false,
+      status: 'initializing',
+      error: dbHealth.error || 'Database connection pending',
+      timestamp: new Date().toISOString(),
+    });
   }
 });
 
