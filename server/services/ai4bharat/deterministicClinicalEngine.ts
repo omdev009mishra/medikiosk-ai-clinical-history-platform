@@ -1161,11 +1161,11 @@ export function processDeterministicTurn(params: {
   // Handle confirmation phase responses
   if (prevState.awaitingConfirmation) {
     const isConfirm =
-      /^(\s*(confirm|yes|yeah|haan|han|ji|ji haan|सही है|हाँ|हां)\b|confirm\s*\(|हाँ,\s*सही)/iu.test(answer);
+      /^(\s*(confirm|yes|yeah|haan|han|ji|ji haan)\b|सही|हाँ|हां|confirm\s*\()/iu.test(answer);
     const isRepeat =
-      /^(\s*(repeat|again|दोहराएं|फिर से)\b|repeat\s*\()/iu.test(answer);
+      /^(\s*(repeat|again)\b|दोहराएं|फिर\s*से|repeat\s*\()/iu.test(answer);
     const isCorrectClick =
-      /^(\s*(correct|change|edit|बदलें|गलत)\b|correct\s*\()/iu.test(answer);
+      /^(\s*(correct|change|edit)\b|बदलें|गलत|correct\s*\()/iu.test(answer);
 
     if (isConfirm && !isCorrectClick) {
       const finalized: Record<string, any> = {
