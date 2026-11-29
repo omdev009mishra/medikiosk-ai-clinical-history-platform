@@ -26,6 +26,7 @@ services:
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
     volumes:
+      - medikiosk_data:/app/data
       - medikiosk_uploads:/app/data/uploads
     depends_on:
       postgres:
@@ -104,6 +105,8 @@ services:
 
 volumes:
   medikiosk_pgdata:
+    driver: local
+  medikiosk_data:
     driver: local
   medikiosk_uploads:
     driver: local
