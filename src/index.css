@@ -1,5 +1,18 @@
 @import "tailwindcss";
 
+@theme {
+  --font-serif: 'Newsreader', Georgia, serif;
+  --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  --color-warm-bg: #FAF9F6;
+  --color-warm-card: #FFFFFF;
+  --color-warm-text: #2D312E;
+  --color-warm-heading: #1F2922;
+  --color-warm-border: #E8E7E0;
+  --color-sage: #8BA888;
+  --color-sage-dark: #5B7558;
+  --color-sage-light: #F0F4EF;
+}
+
 @layer base {
   :root {
     --medical-teal: #0d766e;
@@ -7,16 +20,16 @@
     --medical-teal-dark: #115e59;
     --medical-blue: #0284c7;
     --medical-blue-light: #f0f9ff;
-    --surface-bg: #f8fafc;
+    --surface-bg: #FAF9F6;
     --surface-card: #ffffff;
-    --text-primary: #0f172a;
-    --text-secondary: #475569;
-    --text-muted: #94a3b8;
+    --text-primary: #2D312E;
+    --text-secondary: #5B635E;
+    --text-muted: #8E9790;
   }
 
   body {
-    background-color: #f8fafc;
-    color: #0f172a;
+    background-color: #FAF9F6;
+    color: #2D312E;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     -webkit-tap-highlight-color: transparent;
   }

@@ -25,7 +25,7 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
   onClose,
   onSuccess,
 }) => {
-  const [pin, setPin] = useState<string>('9999');
+  const [pin, setPin] = useState<string>('');
   const [error, setError] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(false);
 
@@ -36,7 +36,7 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
     setError('');
 
     if (!pin || pin.length < 4) {
-      setError('Please enter 4-digit Administrator Key (Default: 9999)');
+      setError('Please enter your Administrator Security Key');
       return;
     }
 
@@ -46,7 +46,7 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
       if (res.success && res.admin) {
         onSuccess(res.admin);
       } else {
-        setError(res.error?.message || 'Invalid Administrator Security PIN. (Default: 9999)');
+        setError(res.error?.message || 'Invalid Administrator Security PIN.');
       }
     } catch (err: any) {
       setError(err.message || 'Authentication failed');
@@ -93,10 +93,10 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
           <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-2 text-xs text-slate-700">
             <div className="flex items-center gap-2 text-slate-900 font-bold">
               <Building2 className="w-4 h-4 text-indigo-700" />
-              <span>Facility: All India Institute of Ayurveda (AIIA)</span>
+              <span>Facility: MediKiosk Central Hospital</span>
             </div>
             <div className="text-slate-500 font-mono text-[11px]">
-              Health Facility Registry (HFR) ID: <strong className="text-slate-800">IN-DL-AIIA-00912</strong>
+              Health Facility Registry (HFR) ID: <strong className="text-slate-800">IN-DL-CENTRAL-00912</strong>
             </div>
             <div className="text-slate-600 text-[11px] pt-1 border-t border-slate-200">
               Responsible for enrolling physicians, verifying HPR &amp; State Medical Council credentials, room allocations, and DPDP compliance auditing.
@@ -111,7 +111,7 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
                 Administrator Security PIN
               </label>
               <span className="text-[11px] text-slate-500">
-                Demo Key: <strong>9999</strong>
+                Authorized Personnel Only
               </span>
             </div>
             <div className="relative">
@@ -123,7 +123,7 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
                   setPin(e.target.value);
                   setError('');
                 }}
-                placeholder="Enter 4-digit Master PIN (9999)"
+                placeholder="Enter Administrator Security Key"
                 className="w-full px-4 py-3 bg-white border-2 border-slate-200 rounded-2xl text-base font-mono tracking-widest focus:border-amber-600 focus:ring-2 focus:ring-amber-600/20 focus:outline-hidden"
               />
               <button

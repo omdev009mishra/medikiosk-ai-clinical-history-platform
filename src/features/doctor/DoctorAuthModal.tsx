@@ -37,14 +37,13 @@ export const PRESET_DOCTORS: DoctorUser[] = [
   {
     id: 'DOC_DR_KULKARNI',
     name: 'Dr. Sneha Kulkarni',
-    regNo: 'AYUSH-DEL-2016-441',
+    regNo: 'DMC-2016-44102',
     hprId: '91-4402-9912-1104',
-    department: 'Kayachikitsa & AYUSH OPD',
+    department: 'General OPD & Internal Medicine',
     chamber: 'Chamber 204',
     role: 'PHYSICIAN',
     avatarInitials: 'SK',
     status: 'ON_DUTY',
-    pin: '1234',
   },
   {
     id: 'DOC_DR_NAIR',
@@ -56,7 +55,6 @@ export const PRESET_DOCTORS: DoctorUser[] = [
     role: 'CHIEF_CONSULTANT',
     avatarInitials: 'PN',
     status: 'ON_DUTY',
-    pin: '1234',
   },
 ];
 
@@ -67,7 +65,7 @@ export const DoctorAuthModal: React.FC<DoctorAuthModalProps> = ({
 }) => {
   const [doctorList, setDoctorList] = useState<DoctorUser[]>(PRESET_DOCTORS);
   const [selectedDoctorId, setSelectedDoctorId] = useState<string>('DOC_DR_VERMA');
-  const [pin, setPin] = useState<string>('1234');
+  const [pin, setPin] = useState<string>('');
   const [error, setError] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(false);
   const [customMode, setCustomMode] = useState<boolean>(false);
@@ -124,25 +122,30 @@ export const DoctorAuthModal: React.FC<DoctorAuthModalProps> = ({
 
     const doc = doctorList.find((d) => d.id === selectedDoctorId) || doctorList[0];
     
-    // Check PIN: matches doc.pin or '1234'
-    const expectedPin = doc.pin || '1234';
-    if (pin !== expectedPin && pin !== '1234') {
-      setError(`Invalid Clinical PIN for ${doc.name}. (Default: ${expectedPin})`);
+    if (!pin || pin.length < 4) {
+      setError('Please enter your 4-digit Clinical PIN');
       return;
     }
 
-    if (doc.status === 'SUSPENDED') {
-      setError(`Physician access for ${doc.name} is currently SUSPENDED by Hospital Administration.`);
-      return;
+    setLoading(true);
+    try {
+      const res = await api.loginDoctor(pin, doc.id);
+      if (res.success && (res.doctor || res.data?.user)) {
+        onSuccess(res.doctor || res.data.user);
+      } else {
+        setError(res.error?.message || 'Invalid Clinical PIN. Please try again.');
+      }
+    } catch (err: any) {
+      setError(err.message || 'Authentication failed. Please verify credentials.');
+    } finally {
+      setLoading(false);
     }
-
-    onSuccess(doc);
   };
 
   const handleQuickSelect = (doc: DoctorUser) => {
     setSelectedDoctorId(doc.id);
     setCustomMode(false);
-    setPin(doc.pin || '1234');
+    setPin('');
     setError('');
   };
 
@@ -302,7 +305,7 @@ export const DoctorAuthModal: React.FC<DoctorAuthModalProps> = ({
                 <KeyRound className="w-3.5 h-3.5 text-teal-700" />
                 Physician Security PIN
               </label>
-              <span className="text-[11px] text-slate-500">Demo PIN: <strong>1234</strong></span>
+              <span className="text-[11px] text-slate-500">Authorized Doctors Only</span>
             </div>
             <div className="relative">
               <input
@@ -313,7 +316,7 @@ export const DoctorAuthModal: React.FC<DoctorAuthModalProps> = ({
                   setPin(e.target.value);
                   setError('');
                 }}
-                placeholder="Enter 4-digit Clinical PIN (1234)"
+                placeholder="Enter 4-digit Clinical PIN"
                 className="w-full px-4 py-3 bg-white border-2 border-slate-200 rounded-2xl text-base font-mono tracking-widest focus:border-teal-700 focus:ring-2 focus:ring-teal-700/20 focus:outline-hidden"
               />
               <button

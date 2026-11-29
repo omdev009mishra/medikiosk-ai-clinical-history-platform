@@ -13,12 +13,16 @@ import tempfile
 import logging
 from contextlib import asynccontextmanager
 from typing import Optional
+from pydantic import BaseModel
 from fastapi import FastAPI, UploadFile, File, Form, Query, HTTPException, status
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from config import get_config
 from services.whisper_service import WhisperService
+from services.pipecat_voice_service import PipecatVoiceService
+from services.tts_service import MultilingualTTSService
+from services.ai4bharat_adapters import get_provider_registry
 
 logger = logging.getLogger("speech_service.main")
 logging.basicConfig(level=logging.INFO)
@@ -127,10 +131,6 @@ async def transcribe_audio(
 # ==========================================
 # Pipecat Multilingual Real-Time Voice Layer
 # ==========================================
-from pydantic import BaseModel
-from services.pipecat_voice_service import PipecatVoiceService
-from services.tts_service import MultilingualTTSService
-
 class TTSRequestModel(BaseModel):
     text: str
     language: Optional[str] = "hi"
@@ -224,6 +224,107 @@ async def pipecat_turn(
                 os.remove(temp_file_path)
             except Exception:
                 pass
+
+# ==========================================
+# AI4Bharat Multilingual Adapter Endpoints
+# ==========================================
+class AI4BharatTTSRequest(BaseModel):
+    text: str
+    language: Optional[str] = "hi"
+    gender: Optional[str] = "female"
+    speaker: Optional[str] = None
+
+
+class AI4BharatTranslateRequest(BaseModel):
+    text: str
+    sourceLanguage: Optional[str] = None
+    targetLanguage: Optional[str] = None
+    source_language: Optional[str] = None
+    target_language: Optional[str] = None
+
+
+@app.get("/ai4bharat/status")
+def ai4bharat_status():
+    registry = get_provider_registry()
+    return JSONResponse(content=registry.get_status())
+
+
+@app.get("/ai4bharat/languages")
+def ai4bharat_languages():
+    registry = get_provider_registry()
+    languages = registry.get_supported_languages()
+    return JSONResponse(content={"languages": languages, "count": len(languages)})
+
+
+@app.post("/ai4bharat/transcribe")
+async def ai4bharat_transcribe(
+    file: UploadFile = File(...),
+    language: Optional[str] = Form(None),
+    lang: Optional[str] = Query(None),
+):
+    if not file:
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"success": False, "text": "", "error": "No audio file provided in request."},
+        )
+
+    contents = await file.read()
+    target_lang = language or lang or "hi"
+    registry = get_provider_registry()
+    result = await registry.asr.transcribe(
+        audio_bytes=contents,
+        language=target_lang,
+        filename=file.filename or "recording.wav",
+    )
+
+    if not result.get("success"):
+        error_code = result.get("errorCode")
+        http_status = (
+            status.HTTP_400_BAD_REQUEST
+            if error_code == "INVALID_AUDIO"
+            else status.HTTP_503_SERVICE_UNAVAILABLE
+        )
+        return JSONResponse(status_code=http_status, content=result)
+
+    return JSONResponse(content=result)
+
+
+@app.post("/ai4bharat/synthesize")
+async def ai4bharat_synthesize(req: AI4BharatTTSRequest):
+    if not req.text or not req.text.strip():
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"success": False, "error": "Text is required for TTS synthesis."},
+        )
+
+    registry = get_provider_registry()
+    result = await registry.tts.synthesize(
+        text=req.text,
+        language=req.language or "hi",
+        gender=req.gender or "female",
+        speaker=req.speaker,
+    )
+    return JSONResponse(content=result)
+
+
+@app.post("/ai4bharat/translate")
+async def ai4bharat_translate(req: AI4BharatTranslateRequest):
+    if not req.text or not req.text.strip():
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"success": False, "error": "Text is required for translation."},
+        )
+
+    src = req.sourceLanguage or req.source_language or "hi"
+    tgt = req.targetLanguage or req.target_language or "en"
+    registry = get_provider_registry()
+    result = await registry.translation.translate(
+        text=req.text,
+        source_language=src,
+        target_language=tgt,
+    )
+    return JSONResponse(content=result)
+
 
 if __name__ == "__main__":
     import uvicorn

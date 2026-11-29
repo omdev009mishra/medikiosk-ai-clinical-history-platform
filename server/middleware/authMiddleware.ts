@@ -5,38 +5,64 @@ export interface AuthenticatedRequest extends Request {
   user?: AuthTokenPayload;
 }
 
-function extractTokenFromCookie(cookieHeader?: string): string | null {
-  if (!cookieHeader) return null;
-  const match = cookieHeader.match(/(?:^|;\s*)(?:auth_token|session_token|token)=([^;]+)/);
-  return match ? decodeURIComponent(match[1]) : null;
-}
-
-export const authenticateToken = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+export function extractToken(req: Request): string | null {
   const authHeader = req.headers['authorization'];
-  let token = authHeader && authHeader.startsWith('Bearer ')
-    ? authHeader.split(' ')[1]
-    : (req.headers['x-access-token'] as string);
-
-  if (!token && req.headers.cookie) {
-    token = extractTokenFromCookie(req.headers.cookie) || undefined;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    return authHeader.split(' ')[1].trim();
   }
 
+  const customHeader = req.headers['x-access-token'] as string;
+  if (customHeader) {
+    return customHeader.trim();
+  }
+
+  if (req.headers.cookie) {
+    const match = req.headers.cookie.match(/(?:^|;\s*)(?:auth_token|session_token|token)=([^;]+)/);
+    if (match) {
+      return decodeURIComponent(match[1]).trim();
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Strict authentication middleware: Requires a cryptographically valid, non-expired token.
+ * Never assigns default doctor or admin privileges to unauthenticated requests.
+ */
+export const authenticateToken = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+  const token = extractToken(req);
+
   if (!token) {
-    // Default fallback mock session for local development
-    req.user = {
-      userId: 'DOC_DR_VERMA',
-      email: 'dr.verma@hospital.aiia.gov.in',
-      name: 'Dr. Alok Verma',
-      role: 'DOCTOR',
-    };
-    return next();
+    return res.status(401).json({
+      success: false,
+      error: { message: 'Authentication required. Access denied.' },
+    });
   }
 
   const payload = authService.verifyToken(token);
   if (!payload) {
-    return res.status(401).json({ success: false, error: 'Unauthorized or token expired' });
+    return res.status(401).json({
+      success: false,
+      error: { message: 'Invalid or expired session token. Please sign in again.' },
+    });
   }
 
   req.user = payload;
+  next();
+};
+
+/**
+ * Optional authentication middleware: populates req.user if a valid token is presented,
+ * but does not reject requests without tokens (e.g. for patient intake kiosks).
+ */
+export const optionalAuth = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+  const token = extractToken(req);
+  if (token) {
+    const payload = authService.verifyToken(token);
+    if (payload) {
+      req.user = payload;
+    }
+  }
   next();
 };

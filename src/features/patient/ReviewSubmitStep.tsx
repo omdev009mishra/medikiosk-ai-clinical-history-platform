@@ -1,18 +1,14 @@
 import React, { useState, useEffect } from 'react';
 import {
-  CheckCircle2,
   Printer,
-  Sparkles,
   RefreshCw,
-  Building2,
-  Calendar,
   AlertTriangle,
-  FileCheck,
-  Stethoscope,
   ArrowRight,
   Clock,
   Check,
   HeartPulse,
+  Download,
+  Info,
 } from 'lucide-react';
 import { ClinicalEncounter, LanguageCode, Patient } from '../../types/client';
 import { api } from '../../services/api';
@@ -37,6 +33,8 @@ export const ReviewSubmitStep: React.FC<ReviewSubmitStepProps> = ({
   const [generating, setGenerating] = useState(false);
   const [submitted, setSubmitted] = useState(false);
   const [autoResetTimer, setAutoResetTimer] = useState<number>(45);
+  const [exportingJson, setExportingJson] = useState(false);
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
 
   // Auto-reset countdown once submitted so the kiosk is ready for the next patient in line
   useEffect(() => {
@@ -79,6 +77,37 @@ export const ReviewSubmitStep: React.FC<ReviewSubmitStepProps> = ({
 
   const handlePrint = () => {
     window.print();
+  };
+
+  const handleExportJson = async () => {
+    setExportingJson(true);
+    setExportNotice(null);
+    try {
+      const res = await api.exportEncounterJson(encounter.id);
+      const payload = res?.data ?? res;
+      const jsonString = JSON.stringify(payload, null, 2);
+      const blob = new Blob([jsonString], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `medikiosk-summary-${encounter.id}.json`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      setExportNotice(
+        isHindi ? 'संरचित JSON सारांश डाउनलोड हो गया।' : 'Structured JSON summary downloaded.'
+      );
+    } catch (err) {
+      console.error('Error exporting encounter JSON:', err);
+      setExportNotice(
+        isHindi
+          ? 'JSON निर्यात करने में समस्या आई। कृपया पुनः प्रयास करें।'
+          : 'Unable to export structured JSON right now.'
+      );
+    } finally {
+      setExportingJson(false);
+    }
   };
 
   return (
@@ -127,24 +156,52 @@ export const ReviewSubmitStep: React.FC<ReviewSubmitStepProps> = ({
             </div>
           )}
 
-          <button
-            type="button"
-            onClick={handleSubmitIntake}
-            disabled={generating}
-            className="w-full py-4 px-6 bg-teal-700 hover:bg-teal-800 active:bg-teal-900 text-white font-extrabold text-base sm:text-lg rounded-2xl shadow-md shadow-teal-700/20 transition-all flex items-center justify-center gap-2 cursor-pointer transform active:scale-98"
-          >
-            {generating ? (
-              <>
-                <RefreshCw className="w-5 h-5 animate-spin" />
-                <span>{isHindi ? 'टोकन तैयार हो रहा है...' : 'Preparing Doctor Token...'}</span>
-              </>
-            ) : (
-              <>
-                <span>{isHindi ? 'टोकन जारी करें और समाप्त करें' : 'Generate Token & Finish'}</span>
-                <ArrowRight className="w-5 h-5 stroke-[2.5]" />
-              </>
-            )}
-          </button>
+          <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-2xl text-slate-700 text-xs font-medium flex items-start gap-2 text-left">
+            <Info className="w-4 h-4 text-teal-700 shrink-0 mt-0.5" />
+            <div>
+              <div>Structured patient-reported clinical history for healthcare worker review. Not a medical diagnosis.</div>
+              {isHindi && (
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  यह मरीज द्वारा बताया गया संरचित स्वास्थ्य इतिहास है, केवल डॉक्टर की समीक्षा के लिए। यह कोई चिकित्सकीय निदान नहीं है।
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row items-center gap-3">
+            <button
+              type="button"
+              onClick={handleExportJson}
+              disabled={exportingJson}
+              className="w-full sm:w-auto py-4 px-5 bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 font-bold text-sm rounded-2xl transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              <Download className="w-4 h-4 text-teal-700" />
+              <span>{exportingJson ? (isHindi ? 'डाउनलोड...' : 'Exporting...') : 'Export Structured JSON'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleSubmitIntake}
+              disabled={generating}
+              className="w-full sm:flex-1 py-4 px-6 bg-teal-700 hover:bg-teal-800 active:bg-teal-900 text-white font-extrabold text-base sm:text-lg rounded-2xl shadow-md shadow-teal-700/20 transition-all flex items-center justify-center gap-2 cursor-pointer transform active:scale-98"
+            >
+              {generating ? (
+                <>
+                  <RefreshCw className="w-5 h-5 animate-spin" />
+                  <span>{isHindi ? 'टोकन तैयार हो रहा है...' : 'Preparing Doctor Token...'}</span>
+                </>
+              ) : (
+                <>
+                  <span>{isHindi ? 'टोकन जारी करें और समाप्त करें' : 'Generate Token & Finish'}</span>
+                  <ArrowRight className="w-5 h-5 stroke-[2.5]" />
+                </>
+              )}
+            </button>
+          </div>
+
+          {exportNotice && (
+            <p className="text-xs font-semibold text-teal-800">{exportNotice}</p>
+          )}
         </div>
       ) : (
         /* The Clean Success / Token Screen */
@@ -198,12 +255,12 @@ export const ReviewSubmitStep: React.FC<ReviewSubmitStepProps> = ({
             </span>
           </div>
 
-          {/* Actions: Print Token & Done */}
-          <div className="flex flex-col sm:flex-row items-center justify-center gap-3 max-w-md mx-auto pt-2">
+          {/* Actions: Print Token, Export Structured JSON & Done */}
+          <div className="flex flex-col sm:flex-row items-center justify-center gap-3 max-w-xl mx-auto pt-2">
             <button
               type="button"
               onClick={handlePrint}
-              className="w-full sm:w-auto flex-1 py-3.5 px-6 bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 font-extrabold text-sm rounded-2xl transition-colors flex items-center justify-center gap-2 shadow-2xs cursor-pointer"
+              className="w-full sm:w-auto flex-1 py-3.5 px-5 bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 font-extrabold text-sm rounded-2xl transition-colors flex items-center justify-center gap-2 shadow-2xs cursor-pointer"
             >
               <Printer className="w-4 h-4 text-slate-600" />
               <span>{isHindi ? 'पर्ची प्रिंट करें' : 'Print Token'}</span>
@@ -211,12 +268,32 @@ export const ReviewSubmitStep: React.FC<ReviewSubmitStepProps> = ({
 
             <button
               type="button"
+              onClick={handleExportJson}
+              disabled={exportingJson}
+              className="w-full sm:w-auto flex-1 py-3.5 px-5 bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 font-extrabold text-sm rounded-2xl transition-colors flex items-center justify-center gap-2 shadow-2xs cursor-pointer disabled:opacity-50"
+            >
+              <Download className="w-4 h-4 text-teal-700" />
+              <span>{exportingJson ? (isHindi ? 'डाउनलोड...' : 'Exporting...') : 'Export Structured JSON'}</span>
+            </button>
+
+            <button
+              type="button"
               onClick={onStartNewIntake}
-              className="w-full sm:w-auto flex-1 py-3.5 px-8 bg-teal-700 hover:bg-teal-800 active:bg-teal-900 text-white font-extrabold text-sm rounded-2xl shadow-md shadow-teal-700/20 transition-all flex items-center justify-center gap-2 cursor-pointer"
+              className="w-full sm:w-auto flex-1 py-3.5 px-7 bg-teal-700 hover:bg-teal-800 active:bg-teal-900 text-white font-extrabold text-sm rounded-2xl shadow-md shadow-teal-700/20 transition-all flex items-center justify-center gap-2 cursor-pointer"
             >
               <span>{isHindi ? 'पूर्ण' : 'Done'}</span>
               <Check className="w-4 h-4 stroke-[3]" />
             </button>
+          </div>
+
+          {exportNotice && (
+            <p className="text-xs font-semibold text-teal-800">{exportNotice}</p>
+          )}
+
+          {/* Non-diagnostic Notice */}
+          <div className="p-3 bg-slate-50 border border-slate-200 rounded-2xl text-slate-600 text-xs font-medium flex items-center justify-center gap-2">
+            <Info className="w-4 h-4 text-teal-700 shrink-0" />
+            <span>Structured patient-reported clinical history for healthcare worker review. Not a medical diagnosis.</span>
           </div>
 
           {/* Auto-reset timer hint */}

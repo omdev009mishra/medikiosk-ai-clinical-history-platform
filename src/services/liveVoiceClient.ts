@@ -1,15 +1,17 @@
 /**
  * MediKiosk Real-Time Full-Duplex Live Voice Client
- * High-performance Web Audio API + WebSocket streaming client for Gemini Live
+ * High-performance Web Audio API + WebSocket streaming client for Gemini Live & Fallback Neural Voice
  *
- * Features:
- * - Robust microphone permission & track state monitoring
- * - Guaranteed AudioContext resumption (handles browser autoplay policy)
- * - Anti-throttled MediaStreamAudioDestination sink (prevents ScriptProcessor sleep)
- * - Accurate sample-rate resampling from native (44.1k/48k) to 16kHz signed PCM16
- * - Continuous audio streaming (unblocked by VAD)
- * - Dual-layer Instant Barge-in / Interruption handling (<50ms latency)
- * - Built-in Microphone Self-Test diagnostic
+ * Audio Engineering Features:
+ * - Jitter-buffered, gap-free streaming audio playback (eliminates clicking, pops, and cutoffs)
+ * - Anti-throttled MediaStreamAudioDestination sink (prevents browser script processor sleeping)
+ * - Clamped 16kHz linear PCM resampling with anti-clipping protection
+ * - Acoustic Echo Gated Barge-in (elevated threshold during AI speech prevents self-interruption)
+ * - Instant Barge-in / Interruption handling (<50ms latency)
+ * - Dynamic voice selection & speech speed controls
+ * - Speaker mute and microphone mute toggles
+ * - Automatic reconnection with exponential backoff on network drop
+ * - Audio self-test diagnostic
  */
 
 export type DetailedVoiceState =
@@ -55,7 +57,11 @@ export interface LiveVoiceCallbacks {
   onInterviewCompleted?: (encounterData: any) => void;
   onEmergencyDetected?: (data: any) => void;
   onError?: (error: string) => void;
+  onProviderChange?: (provider: 'gemini-live' | 'fallback') => void;
 }
+
+import { getCachedMicrophoneStream } from './sharedAudioSession';
+import { getApiBaseUrl } from './api';
 
 export class StreamingAudioPlayer {
   private audioCtx: AudioContext | null = null;
@@ -67,6 +73,13 @@ export class StreamingAudioPlayer {
   private volumeCallback?: (vol: number) => void;
   private playbackEndedCallback?: () => void;
   private animFrameId: number | null = null;
+  private endGraceTimer: any = null;
+  private isSpeakerMuted: boolean = false;
+  private volume: number = 1.0;
+  private playbackSpeed: number = 1.0;
+
+  // Jitter buffer lead time in seconds (60ms) to ensure continuous, gap-free playback
+  private readonly JITTER_BUFFER_LEAD: number = 0.06;
 
   constructor(onVolume?: (vol: number) => void, onPlaybackEnded?: () => void) {
     this.volumeCallback = onVolume;
@@ -80,12 +93,11 @@ export class StreamingAudioPlayer {
       this.analyser = this.audioCtx.createAnalyser();
       this.analyser.fftSize = 256;
       this.gainNode = this.audioCtx.createGain();
-      this.gainNode.gain.value = 1.0;
+      this.gainNode.gain.value = this.isSpeakerMuted ? 0 : this.volume;
       this.gainNode.connect(this.analyser);
       this.analyser.connect(this.audioCtx.destination);
     }
     if (this.audioCtx.state === 'suspended') {
-      console.log('[AUDIO CONTEXT] Output context suspended, resuming...');
       this.audioCtx.resume();
     }
     return this.audioCtx;
@@ -95,10 +107,36 @@ export class StreamingAudioPlayer {
     return this.isPlaying;
   }
 
+  public setSpeed(speed: number): void {
+    this.playbackSpeed = Math.max(0.7, Math.min(1.4, speed));
+  }
+
+  public getSpeed(): number {
+    return this.playbackSpeed;
+  }
+
+  public setSpeakerMuted(muted: boolean): void {
+    this.isSpeakerMuted = muted;
+    if (this.gainNode && this.audioCtx) {
+      this.gainNode.gain.setValueAtTime(muted ? 0 : this.volume, this.audioCtx.currentTime);
+    }
+  }
+
+  public getSpeakerMuted(): boolean {
+    return this.isSpeakerMuted;
+  }
+
+  public setVolume(vol: number): void {
+    this.volume = Math.max(0, Math.min(1.0, vol));
+    if (this.gainNode && this.audioCtx && !this.isSpeakerMuted) {
+      this.gainNode.gain.setValueAtTime(this.volume, this.audioCtx.currentTime);
+    }
+  }
+
   public async playChunk(base64Audio: string, mimeType: string = 'audio/pcm;rate=24000'): Promise<void> {
     try {
       const ctx = this.initContext();
-      
+
       const binaryString = window.atob(base64Audio);
       const len = binaryString.length;
       const bytes = new Uint8Array(len);
@@ -109,11 +147,20 @@ export class StreamingAudioPlayer {
       let audioBuffer: AudioBuffer;
 
       if (mimeType.includes('mp3') || mimeType.includes('mpeg') || mimeType.includes('wav')) {
-        // Encoded audio format (e.g. from TTS fallback)
         audioBuffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
       } else {
-        // Raw 24kHz Linear PCM16 format (e.g. from Gemini Live)
-        const int16 = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 2);
+        // Raw 24kHz Linear PCM16 format (Gemini Live native audio)
+        const usableBytes = bytes.byteLength - (bytes.byteLength % 2);
+        if (usableBytes === 0) return;
+
+        let int16: Int16Array;
+        if (bytes.byteOffset % 2 === 0) {
+          int16 = new Int16Array(bytes.buffer, bytes.byteOffset, usableBytes / 2);
+        } else {
+          const alignedBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + usableBytes);
+          int16 = new Int16Array(alignedBuffer);
+        }
+
         const numSamples = int16.length;
         if (numSamples === 0) return;
 
@@ -126,14 +173,26 @@ export class StreamingAudioPlayer {
         audioBuffer.getChannelData(0).set(float32);
       }
 
+      // Cancel any pending end grace timer since a new chunk arrived
+      if (this.endGraceTimer) {
+        clearTimeout(this.endGraceTimer);
+        this.endGraceTimer = null;
+      }
+
       const source = ctx.createBufferSource();
       source.buffer = audioBuffer;
+      source.playbackRate.value = this.playbackSpeed;
       source.connect(this.gainNode!);
 
       const currentTime = ctx.currentTime;
-      const startTime = Math.max(currentTime, this.nextStartTime);
-      source.start(startTime);
-      this.nextStartTime = startTime + audioBuffer.duration;
+      // If idle or fallen behind, start with jitter buffer lead time
+      if (!this.isPlaying || this.nextStartTime < currentTime) {
+        this.nextStartTime = currentTime + this.JITTER_BUFFER_LEAD;
+      }
+
+      source.start(this.nextStartTime);
+      const duration = audioBuffer.duration / this.playbackSpeed;
+      this.nextStartTime += duration;
 
       this.activeSources.add(source);
       this.isPlaying = true;
@@ -141,10 +200,16 @@ export class StreamingAudioPlayer {
       source.onended = () => {
         this.activeSources.delete(source);
         if (this.activeSources.size === 0) {
-          this.isPlaying = false;
-          this.nextStartTime = 0;
-          this.stopVolumeMonitor();
-          this.playbackEndedCallback?.();
+          // Grace timer: wait 180ms before concluding speech turn to prevent stutter
+          if (this.endGraceTimer) clearTimeout(this.endGraceTimer);
+          this.endGraceTimer = setTimeout(() => {
+            if (this.activeSources.size === 0) {
+              this.isPlaying = false;
+              this.nextStartTime = 0;
+              this.stopVolumeMonitor();
+              this.playbackEndedCallback?.();
+            }
+          }, 180);
         }
       };
 
@@ -156,6 +221,10 @@ export class StreamingAudioPlayer {
 
   public stopAll(): void {
     try {
+      if (this.endGraceTimer) {
+        clearTimeout(this.endGraceTimer);
+        this.endGraceTimer = null;
+      }
       for (const source of this.activeSources) {
         try {
           source.stop(0);
@@ -217,7 +286,7 @@ export class LiveVoiceClient {
   private detailedState: DetailedVoiceState = 'IDLE';
   private callbacks: LiveVoiceCallbacks = {};
   private player: StreamingAudioPlayer;
-  
+
   // Microphone recording
   private micStream: MediaStream | null = null;
   private inputAudioCtx: AudioContext | null = null;
@@ -225,13 +294,21 @@ export class LiveVoiceClient {
   private micSource: MediaStreamAudioSourceNode | null = null;
   private destinationNode: MediaStreamAudioDestinationNode | null = null;
 
-  // Audio stats & diagnostics
+  // Settings & state
   private chunkCount: number = 0;
   private speechCount: number = 0;
   private isMuted: boolean = false;
   private encounterId: string = '';
   private language: string = 'en';
+  private voiceName: string = 'en-IN-NeerjaNeural';
+  private speechSpeed: number = 1.0;
+  private provider: 'gemini-live' | 'fallback' = 'gemini-live';
   private userInteractionBound: boolean = false;
+
+  // Reconnection tracking
+  private reconnectAttempts: number = 0;
+  private readonly MAX_RECONNECT_ATTEMPTS: number = 3;
+  private isManualDisconnect: boolean = false;
 
   constructor(callbacks: LiveVoiceCallbacks = {}) {
     this.callbacks = callbacks;
@@ -249,7 +326,6 @@ export class LiveVoiceClient {
       }
     );
 
-    // Auto-resume AudioContext on any user interaction
     this.bindUserInteractionResume();
   }
 
@@ -257,10 +333,8 @@ export class LiveVoiceClient {
     if (this.userInteractionBound || typeof window === 'undefined') return;
     const resumeHandler = async () => {
       if (this.inputAudioCtx && this.inputAudioCtx.state === 'suspended') {
-        console.log('[AUDIO CONTEXT] Resuming via user gesture...');
         try {
           await this.inputAudioCtx.resume();
-          console.log('[AUDIO CONTEXT] Resumed successfully. State:', this.inputAudioCtx.state);
         } catch (err) {
           console.error('[AUDIO CONTEXT] Resume error:', err);
         }
@@ -279,81 +353,31 @@ export class LiveVoiceClient {
     return this.detailedState;
   }
 
+  public getProvider(): 'gemini-live' | 'fallback' {
+    return this.provider;
+  }
+
   private setState(newState: LiveVoiceState, detailed?: DetailedVoiceState): void {
     this.state = newState;
     if (detailed) {
       this.detailedState = detailed;
     }
-    console.log(`[LiveVoiceClient] State: ${newState} (Detailed: ${this.detailedState})`);
     this.callbacks.onStateChange?.(newState, this.detailedState);
   }
 
-  /**
-   * Run a 2-second microphone diagnostic self-test
-   */
-  public async testMicrophone(durationMs = 2000): Promise<{ success: boolean; maxRms: number; error?: string }> {
-    console.log('[MIC] Starting microphone diagnostic self-test...');
-    try {
-      const testStream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      });
-      const tracks = testStream.getAudioTracks();
-      if (tracks.length === 0 || !tracks[0].enabled || tracks[0].readyState !== 'live') {
-        testStream.getTracks().forEach((t) => t.stop());
-        return { success: false, maxRms: 0, error: 'No live audio tracks found' };
-      }
-
-      const AudioCtxClass = window.AudioContext || (window as any).webkitAudioContext;
-      const ctx = new AudioCtxClass();
-      if (ctx.state === 'suspended') {
-        await ctx.resume();
-      }
-
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 512;
-      const source = ctx.createMediaStreamSource(testStream);
-      source.connect(analyser);
-
-      const buffer = new Float32Array(analyser.fftSize);
-      let maxRms = 0;
-      const startTime = Date.now();
-
-      await new Promise<void>((resolve) => {
-        const check = () => {
-          analyser.getFloatTimeDomainData(buffer);
-          let sum = 0;
-          for (let i = 0; i < buffer.length; i++) {
-            sum += buffer[i] * buffer[i];
-          }
-          const rms = Math.sqrt(sum / buffer.length);
-          if (rms > maxRms) maxRms = rms;
-
-          if (Date.now() - startTime < durationMs) {
-            requestAnimationFrame(check);
-          } else {
-            resolve();
-          }
-        };
-        requestAnimationFrame(check);
-      });
-
-      // Cleanup test resources
-      source.disconnect();
-      testStream.getTracks().forEach((t) => t.stop());
-      ctx.close();
-
-      console.log(`[MIC] Self-test complete. Max RMS: ${maxRms.toFixed(5)}`);
-      return { success: maxRms > 0.0001, maxRms };
-    } catch (err: any) {
-      console.error('[MIC] Self-test failed:', err);
-      return { success: false, maxRms: 0, error: err.message || 'Microphone access denied' };
-    }
-  }
-
-  public async connect(encounterId: string, language: string = 'en'): Promise<void> {
+  public async connect(
+    encounterId: string,
+    language: string = 'en',
+    voiceName: string = 'en-IN-NeerjaNeural',
+    speed: number = 1.0
+  ): Promise<void> {
     this.encounterId = encounterId;
     this.language = language;
+    this.voiceName = voiceName;
+    this.speechSpeed = speed;
+    this.player.setSpeed(speed);
     this.chunkCount = 0;
+    this.isManualDisconnect = false;
     this.setState('connecting', 'MIC_PERMISSION_REQUESTED');
 
     try {
@@ -361,42 +385,96 @@ export class LiveVoiceClient {
       await this.startMicrophoneCapture();
 
       // 2. Establish WebSocket connection
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const host = window.location.host;
-      const wsUrl = `${protocol}//${host}/api/live-voice?encounterId=${encodeURIComponent(encounterId)}&language=${encodeURIComponent(language)}`;
-
-      console.log(`[LiveVoiceClient] Connecting to WebSocket: ${wsUrl}`);
-      this.ws = new WebSocket(wsUrl);
-      this.ws.binaryType = 'arraybuffer';
-
-      this.ws.onopen = () => {
-        console.log('[LiveVoiceClient] WebSocket opened.');
-        this.setState('connecting', 'MIC_CONNECTED');
-      };
-
-      this.ws.onmessage = (event) => {
-        this.handleServerMessage(event.data);
-      };
-
-      this.ws.onerror = (err) => {
-        console.error('[LiveVoiceClient] WebSocket error:', err);
-        this.setState('error', 'ERROR');
-        this.callbacks.onError?.('Live voice WebSocket connection error');
-      };
-
-      this.ws.onclose = (event) => {
-        console.log('[LiveVoiceClient] WebSocket closed:', event.code, event.reason);
-        if (this.state !== 'completed') {
-          this.setState('idle', 'IDLE');
-        }
-      };
-
+      this.initWebSocket();
     } catch (err: any) {
       console.error('[LiveVoiceClient] Failed to initialize live voice:', err);
       this.setState('error', 'ERROR');
       this.callbacks.onError?.(err.message || 'Microphone access or live connection failed');
       this.disconnect();
     }
+  }
+
+  private getWebSocketBaseUrl(): string {
+    const isPageHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
+
+    const configuredWs = (import.meta.env.VITE_WS_BASE_URL || '').trim().replace(/\/+$/, '').replace(/\/api$/, '');
+    if (configuredWs) {
+      if (isPageHttps && configuredWs.startsWith('ws://') && !configuredWs.includes('localhost') && !configuredWs.includes('127.0.0.1')) {
+        return configuredWs.replace(/^ws:\/\//, 'wss://');
+      }
+      return configuredWs;
+    }
+    const configuredApi = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '').replace(/\/api$/, '');
+    if (configuredApi) {
+      if (configuredApi.startsWith('https://')) {
+        return configuredApi.replace(/^https:\/\//, 'wss://');
+      } else if (configuredApi.startsWith('http://')) {
+        if (isPageHttps && !configuredApi.includes('localhost') && !configuredApi.includes('127.0.0.1')) {
+          return configuredApi.replace(/^http:\/\//, 'wss://');
+        }
+        return configuredApi.replace(/^http:\/\//, 'ws://');
+      }
+    }
+    const protocol = isPageHttps ? 'wss:' : 'ws:';
+    const host = typeof window !== 'undefined' ? window.location.host : 'localhost:3000';
+    return `${protocol}//${host}`;
+  }
+
+  private initWebSocket(): void {
+    const baseUrl = this.getWebSocketBaseUrl();
+    const wsUrl = `${baseUrl}/api/live-voice?encounterId=${encodeURIComponent(
+      this.encounterId
+    )}&language=${encodeURIComponent(this.language)}&voice=${encodeURIComponent(
+      this.voiceName
+    )}&speed=${encodeURIComponent(this.speechSpeed)}`;
+
+    console.log(`[LiveVoiceClient] Connecting to WebSocket: ${wsUrl}`);
+    this.ws = new WebSocket(wsUrl);
+    this.ws.binaryType = 'arraybuffer';
+
+    this.ws.onopen = () => {
+      console.log('[LiveVoiceClient] WebSocket opened.');
+      this.reconnectAttempts = 0;
+      this.setState('connecting', 'MIC_CONNECTED');
+    };
+
+    this.ws.onmessage = (event) => {
+      this.handleServerMessage(event.data);
+    };
+
+    this.ws.onerror = (err) => {
+      console.error('[LiveVoiceClient] WebSocket error:', err);
+      if (this.reconnectAttempts < this.MAX_RECONNECT_ATTEMPTS && !this.isManualDisconnect) {
+        this.attemptReconnect();
+      } else {
+        this.setState('error', 'ERROR');
+        this.callbacks.onError?.('Live voice WebSocket connection error');
+      }
+    };
+
+    this.ws.onclose = (event) => {
+      console.log('[LiveVoiceClient] WebSocket closed:', event.code, event.reason);
+      if (this.state !== 'completed' && !this.isManualDisconnect) {
+        if (this.reconnectAttempts < this.MAX_RECONNECT_ATTEMPTS) {
+          this.attemptReconnect();
+        } else {
+          this.setState('idle', 'IDLE');
+        }
+      }
+    };
+  }
+
+  private attemptReconnect(): void {
+    this.reconnectAttempts++;
+    const delay = Math.min(1000 * Math.pow(2, this.reconnectAttempts - 1), 5000);
+    console.warn(`[LiveVoiceClient] Attempting auto-reconnect (${this.reconnectAttempts}/${this.MAX_RECONNECT_ATTEMPTS}) in ${delay}ms...`);
+    this.setState('connecting', 'MIC_CONNECTED');
+
+    setTimeout(() => {
+      if (!this.isManualDisconnect && this.encounterId) {
+        this.initWebSocket();
+      }
+    }, delay);
   }
 
   private handleServerMessage(data: any): void {
@@ -406,40 +484,31 @@ export class LiveVoiceClient {
 
       switch (msg.type) {
         case 'SESSION_READY':
-          console.log('[LiveVoiceClient] Gemini Live session is ready.');
+          console.log('[LiveVoiceClient] Live session is ready. Provider:', msg.provider || 'gemini-live');
+          if (msg.provider) {
+            this.provider = msg.provider;
+            this.callbacks.onProviderChange?.(msg.provider);
+          }
           this.setState('listening', 'MIC_ACTIVE');
           break;
 
         case 'FINAL_TRANSCRIPT':
+        case 'USER_TRANSCRIPT':
           if (msg.text) {
-            console.log(`[STT] Final transcript:\n"${msg.text}"`);
-            this.setState('processing', 'FINAL_TRANSCRIPT');
+            console.log(`[STT] Transcript: "${msg.text}"`);
             this.callbacks.onFinalTranscript?.(msg.text);
+            this.callbacks.onUserTranscript?.(msg.text);
           }
           break;
 
         case 'PARTIAL_TRANSCRIPT':
           if (msg.text) {
-            console.log(`[STT] Partial transcript: ${msg.text}`);
             this.callbacks.onPartialTranscript?.(msg.text);
-          }
-          break;
-
-        case 'USER_TRANSCRIPT':
-          if (msg.text) {
-            console.log(`[STT] Final transcript:\n"${msg.text}"`);
-            this.setState('processing', 'FINAL_TRANSCRIPT');
-            if (this.callbacks.onFinalTranscript) {
-              this.callbacks.onFinalTranscript(msg.text);
-            } else {
-              this.callbacks.onUserTranscript?.(msg.text);
-            }
           }
           break;
 
         case 'AUDIO_CHUNK':
           if (msg.data) {
-            console.log('[VOICE OUTPUT] Speaking AI response');
             this.setState('medikiosk-speaking', 'MEDIKIOSK_SPEAKING');
             this.player.playChunk(msg.data, msg.mimeType);
           }
@@ -453,19 +522,17 @@ export class LiveVoiceClient {
 
         case 'TURN_COMPLETE':
           if (msg.fullText) {
-            console.log('[AI] Response received');
-            console.log(`[AI] Next question generated: "${msg.fullText}"`);
+            console.log(`[AI] Response complete: "${msg.fullText}"`);
             this.callbacks.onAiTurnComplete?.(msg.fullText);
           }
           if (!this.player.getIsPlaying()) {
-            console.log('[VOICE] Returning to listening');
             this.setState('listening', 'MIC_ACTIVE');
           }
           break;
 
         case 'INTERRUPTED':
           console.log('[LiveVoiceClient] Server emitted INTERRUPTED signal -> immediate barge-in');
-          this.handleBargeIn();
+          this.handleBargeIn(false);
           break;
 
         case 'INTERVIEW_COMPLETED':
@@ -492,75 +559,88 @@ export class LiveVoiceClient {
     }
   }
 
-  public handleBargeIn(): void {
-    console.log('[LiveVoiceClient] Executing Instant Barge-in: halting all audio output');
+  public handleBargeIn(sendWsInterrupt = true): void {
+    console.log('[LiveVoiceClient] Executing Instant Barge-in: halting speaker playback');
     this.player.stopAll();
     this.setState('patient-speaking', 'INTERRUPTED');
     this.callbacks.onInterrupted?.();
-    
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+
+    if (sendWsInterrupt && this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'INTERRUPT' }));
     }
   }
 
+  public setVoiceName(voice: string): void {
+    this.voiceName = voice;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'UPDATE_SETTINGS', voiceName: voice }));
+    }
+  }
+
+  public getVoiceName(): string {
+    return this.voiceName;
+  }
+
+  public setSpeechSpeed(speed: number): void {
+    this.speechSpeed = speed;
+    this.player.setSpeed(speed);
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'UPDATE_SETTINGS', speechRate: speed }));
+    }
+  }
+
+  public getSpeechSpeed(): number {
+    return this.speechSpeed;
+  }
+
+  public setSpeakerMuted(muted: boolean): void {
+    this.player.setSpeakerMuted(muted);
+  }
+
+  public getSpeakerMuted(): boolean {
+    return this.player.getSpeakerMuted();
+  }
+
   /**
-   * Continuous 16kHz linear PCM microphone capture
+   * Continuous 16kHz linear PCM microphone capture with Acoustic Echo Gated Barge-In
    */
   private async startMicrophoneCapture(): Promise<void> {
-    console.log('[MIC] Requesting microphone permission');
-    
-    let stream: MediaStream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          sampleRate: 16000,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-    } catch (err: any) {
-      console.error('[MIC ERROR] getUserMedia failed:', err);
-      throw new Error(`Microphone permission denied or unavailable: ${err.message || err}`);
+    let stream: MediaStream | null = getCachedMicrophoneStream();
+    if (!stream || !stream.active) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            channelCount: 1,
+            sampleRate: 16000,
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+      } catch (err: any) {
+        throw new Error(`Microphone permission denied or unavailable: ${err.message || err}`);
+      }
     }
 
-    console.log('[MIC] Microphone permission granted');
-    console.log('[MIC] MediaStream created');
     this.micStream = stream;
-
     const tracks = stream.getAudioTracks();
-    console.log('[MIC] Audio tracks:', tracks.length);
     if (tracks.length === 0) {
       throw new Error('No audio tracks available in microphone stream');
     }
 
     const primaryTrack = tracks[0];
-    console.log(`[MIC] Track state: ${primaryTrack.readyState}`);
-    console.log(`[MIC STATE] enabled: ${primaryTrack.enabled}, muted: ${primaryTrack.muted}, readyState: ${primaryTrack.readyState}`);
-
     if (!primaryTrack.enabled) {
-      console.warn('[MIC] Track is disabled! Enabling track now...');
       primaryTrack.enabled = true;
     }
 
-    // Initialize AudioContext
     const AudioCtxClass = window.AudioContext || (window as any).webkitAudioContext;
     this.inputAudioCtx = new AudioCtxClass();
 
-    console.log(`[AUDIO CONTEXT] State: ${this.inputAudioCtx.state}`);
     if (this.inputAudioCtx.state === 'suspended') {
-      console.log('[AUDIO CONTEXT] Resuming...');
       await this.inputAudioCtx.resume();
-      console.log(`[AUDIO CONTEXT] State: ${this.inputAudioCtx.state}`);
     }
 
-    const inputSampleRate = this.inputAudioCtx.sampleRate;
-    console.log(`[AUDIO] Native sample rate: ${inputSampleRate} Hz`);
-
     this.micSource = this.inputAudioCtx.createMediaStreamSource(stream);
-
-    // Buffer size 2048 gives ~128ms latency chunks at 16kHz
     this.scriptProcessor = this.inputAudioCtx.createScriptProcessor(2048, 1, 1);
 
     this.scriptProcessor.onaudioprocess = (audioProcessingEvent) => {
@@ -568,64 +648,50 @@ export class LiveVoiceClient {
       const inputData = inputBuffer.getChannelData(0);
       const curSampleRate = inputBuffer.sampleRate;
 
-      // 1. Compute RMS Volume for continuous monitoring
+      // 1. RMS Energy volume
       let sumSquares = 0;
       for (let i = 0; i < inputData.length; i++) {
         sumSquares += inputData[i] * inputData[i];
       }
       const rms = Math.sqrt(sumSquares / inputData.length);
-
       this.chunkCount++;
 
-      // Log continuous mic level every 10 frames
-      if (this.chunkCount % 10 === 1) {
-        console.log(`[MIC LEVEL] ${rms.toFixed(4)}`);
-        console.log(`[AUDIO] Capturing microphone frame #${this.chunkCount}, samples: ${inputData.length}, RMS: ${rms.toFixed(4)}`);
-      }
-
-      // Update volume visualizer
+      // Update UI volume visualizer
       if (this.state === 'listening' || this.state === 'patient-speaking') {
         this.callbacks.onVolumeChange?.(Math.min(1, rms * 4));
       }
 
-      // 2. High-precision Resampling to 16000Hz 16-bit Signed PCM
+      // 2. High-precision Resampling to 16000Hz 16-bit Signed PCM with clipping protection
       const pcm16 = this.resampleAndConvertToPCM16(inputData, curSampleRate, 16000);
 
-      if (this.chunkCount % 10 === 1) {
-        console.log(`[AUDIO] Float samples captured: ${inputData.length}, PCM Int16 bytes: ${pcm16.byteLength}, Audio RMS: ${rms.toFixed(4)}`);
-      }
+      // 3. Acoustic Echo Gated VAD & Instant Barge-in
+      // If MediKiosk is speaking, speaker output enters the mic.
+      // We require a higher energy threshold and sustained speech to prevent AI self-interrupting!
+      const isAiSpeaking = this.state === 'medikiosk-speaking' || this.player.getIsPlaying();
+      const speechThreshold = isAiSpeaking ? 0.065 : 0.018;
 
-      // 3. VAD & Instant Barge-in detection (Does NOT block audio sending)
-      const VAD_SPEECH_THRESHOLD = 0.025;
-      const isSpeakingNow = rms > VAD_SPEECH_THRESHOLD;
-
-      if (isSpeakingNow) {
+      if (rms > speechThreshold) {
         this.speechCount += 1;
-        if (this.speechCount >= 2) {
-          // If AI is currently talking, patient speech triggers instant barge-in!
-          if (this.state === 'medikiosk-speaking' || this.player.getIsPlaying()) {
-            console.log('[VAD] Speech detected during AI playback -> BARGE-IN!');
-            this.handleBargeIn();
+        // Require 3 consecutive frames (~200ms) during AI speech to prevent false barge-in
+        const requiredFrames = isAiSpeaking ? 3 : 2;
+
+        if (this.speechCount >= requiredFrames) {
+          if (isAiSpeaking) {
+            console.log('[VAD] Patient voice verified during playback -> Triggering Instant Barge-in');
+            this.handleBargeIn(true);
           } else if (this.state === 'listening') {
-            console.log('[VOICE] Patient speaking');
             this.setState('patient-speaking', 'SPEECH_DETECTED');
           }
         }
       } else {
         this.speechCount = Math.max(0, this.speechCount - 1);
-        if (this.speechCount === 0 && this.state === 'patient-speaking') {
-          if (!this.player.getIsPlaying()) {
-            this.setState('processing', 'TRANSCRIBING');
-          }
+        if (this.speechCount === 0 && this.state === 'patient-speaking' && !isAiSpeaking) {
+          this.setState('processing', 'TRANSCRIBING');
         }
       }
 
-      // 4. CRITICAL: Send ALL microphone audio continuously to WebSocket
-      // In Full-Duplex Live mode, NEVER block or gate audio frames based on VAD!
+      // 4. Send microphone audio continuously to WebSocket
       if (!this.isMuted && this.ws && this.ws.readyState === WebSocket.OPEN) {
-        if (this.chunkCount % 10 === 1) {
-          console.log(`[WS AUDIO] Sending chunk #${this.chunkCount}, bytes: ${pcm16.byteLength}`);
-        }
         try {
           this.ws.send(pcm16.buffer);
         } catch (err) {
@@ -634,20 +700,17 @@ export class LiveVoiceClient {
       }
     };
 
-    // Connect source to scriptProcessor
     this.micSource.connect(this.scriptProcessor);
 
-    // Use MediaStreamAudioDestinationNode as an active sink.
-    // Unlike a gainNode with gain=0, Chrome NEVER sleeps or mutes a MediaStreamDestination!
+    // Active sink ensures background tabs / inactive panes don't throttle audio processing
     this.destinationNode = this.inputAudioCtx.createMediaStreamDestination();
     this.scriptProcessor.connect(this.destinationNode);
 
     this.setState('listening', 'MIC_ACTIVE');
-    console.log('[MIC] Microphone pipeline active and streaming.');
   }
 
   /**
-   * Resamples float32 audio to 16000Hz 16-bit linear PCM with strict clamping
+   * Resamples float32 audio to 16000Hz 16-bit linear PCM with strict clamping to prevent overflow clicks
    */
   private resampleAndConvertToPCM16(
     float32Input: Float32Array,
@@ -682,7 +745,6 @@ export class LiveVoiceClient {
 
   public sendTextMessage(text: string): void {
     if (!text.trim() || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    console.log(`[LiveVoiceClient] Sending text message: "${text}"`);
     this.player.stopAll();
     this.setState('patient-speaking', 'PROCESSING');
     this.ws.send(JSON.stringify({ type: 'TEXT_INPUT', text: text.trim() }));
@@ -690,7 +752,6 @@ export class LiveVoiceClient {
 
   public completeInterview(): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    console.log('[LiveVoiceClient] Requesting interview completion');
     this.player.stopAll();
     this.ws.send(JSON.stringify({ type: 'COMPLETE_INTERVIEW' }));
   }
@@ -701,13 +762,67 @@ export class LiveVoiceClient {
       this.micStream.getAudioTracks().forEach((track) => {
         track.enabled = !muted;
       });
-      const track = this.micStream.getAudioTracks()[0];
-      console.log(`[MIC STATE] enabled: ${track?.enabled}, muted: ${track?.muted}, readyState: ${track?.readyState}`);
     }
   }
 
+  public isMicMuted(): boolean {
+    return this.isMuted;
+  }
+
+  /**
+   * Diagnostic speech verification: plays a natural, high-fidelity neural voice sample
+   */
+  public async testSpeakerAndVoice(): Promise<void> {
+    try {
+      const isHindi = this.language.startsWith('hi');
+      const testPhrase = isHindi
+        ? 'नमस्ते! मैं आपकी सहायता के लिए तैयार हूँ। आपकी आवाज़ साफ़ सुनाई दे रही है।'
+        : 'Hello! I am ready to assist you. Your speakers and audio are working clearly.';
+
+      const res = await fetch(`${getApiBaseUrl()}/speech/tts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          text: testPhrase,
+          language: this.language,
+          voice: this.voiceName,
+          gender: this.voiceName.toLowerCase().includes('prabhat') || this.voiceName.toLowerCase().includes('madhur') ? 'male' : 'female',
+        }),
+      });
+
+      if (res.ok) {
+        const json = await res.json();
+        if (json.success && json.data?.audioBase64) {
+          await this.player.playChunk(json.data.audioBase64, json.data.mimeType || 'audio/mp3');
+          return;
+        }
+      }
+    } catch (e) {
+      console.warn('[AudioTest] Error synthesizing neural test speech:', e);
+    }
+
+    // Graceful offline fallback: gentle chime
+    try {
+      const AudioCtxClass = window.AudioContext || (window as any).webkitAudioContext;
+      const testCtx = new AudioCtxClass();
+      if (testCtx.state === 'suspended') await testCtx.resume();
+      const osc = testCtx.createOscillator();
+      const gain = testCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(523.25, testCtx.currentTime); // C5
+      osc.frequency.exponentialRampToValueAtTime(659.25, testCtx.currentTime + 0.25); // E5
+      gain.gain.setValueAtTime(0.12, testCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, testCtx.currentTime + 0.4);
+      osc.connect(gain);
+      gain.connect(testCtx.destination);
+      osc.start();
+      osc.stop(testCtx.currentTime + 0.45);
+    } catch (_) {}
+  }
+
   public disconnect(): void {
-    console.log('[LiveVoiceClient] Disconnecting microphone & WebSocket...');
+    this.isManualDisconnect = true;
     this.player.stopAll();
     this.player.close();
 

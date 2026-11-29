@@ -28,20 +28,20 @@ const COUNCIL_OPTIONS = [
   'Delhi Medical Council (DMC)',
   'Maharashtra Medical Council (MMC)',
   'Karnataka Medical Council (KMC)',
-  'National Commission for Indian System of Medicine (NCISM / AYUSH)',
-  'Central Council of Indian Medicine (CCIM)',
-  'National Commission for Homoeopathy (NCH)',
+  'State Medical Council (SMC)',
+  'Tamil Nadu Medical Council',
+  'West Bengal Medical Council',
 ];
 
 const DEPARTMENT_OPTIONS = [
   'General Medicine & Emergency Triage',
-  'Kayachikitsa & AYUSH OPD',
+  'General OPD & Internal Medicine',
   'Cardiology & Critical Care',
   'Orthopedics & Joint Care',
   'Pediatrics & Child Health',
   'Pulmonology & Respiratory Medicine',
-  'Shalya Tantra / Surgery & Wound Care',
-  'Panchakarma Specialty Clinic',
+  'General Surgery & Wound Care',
+  'Dermatology & Allergy Clinic',
   'Neurology & Neuro-Medicine',
 ];
 
@@ -50,7 +50,7 @@ const CHAMBER_OPTIONS = [
   'Chamber 102 (ICU Annex)',
   'Chamber 108 (Ground Floor - Emergency)',
   'Chamber 201 (First Floor)',
-  'Chamber 204 (First Floor - AYUSH Wing)',
+  'Chamber 204 (First Floor - East Wing)',
   'Chamber 301 (Second Floor)',
   'Chamber 305 (Specialty OPD)',
 ];
@@ -235,7 +235,7 @@ export const DoctorRegisterModal: React.FC<DoctorRegisterModalProps> = ({
                     setRegNo(e.target.value);
                     setHprVerified(false);
                   }}
-                  placeholder="e.g. MCI-2020-94812 or AYUSH-DEL-102"
+                  placeholder="e.g. MCI-2020-94812 or DMC-2021-102"
                   className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl font-mono focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
                 />
               </div>
@@ -243,7 +243,7 @@ export const DoctorRegisterModal: React.FC<DoctorRegisterModalProps> = ({
 
             <div className="flex items-center justify-between pt-1">
               <div className="text-[11px] text-slate-500">
-                Verifies against National Medical Commission &amp; AYUSH Council database
+                Verifies against National Medical Commission &amp; State Council database
               </div>
               <button
                 type="button"

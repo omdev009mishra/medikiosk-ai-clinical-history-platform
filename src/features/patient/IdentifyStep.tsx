@@ -58,7 +58,7 @@ export const IdentifyStep: React.FC<IdentifyStepProps> = ({ language, onPatientI
         registeredAt: new Date().toISOString(),
       };
       onPatientIdentified(p);
-      setSuccessMsg(isHindi ? 'मरीज लोड हुआ: सुनीता देवी (आयुष सिरदर्द)' : 'Loaded Patient: Sunita Devi (AYUSH Headache)');
+      setSuccessMsg(isHindi ? 'मरीज लोड हुआ: सुनीता देवी (सिरदर्द)' : 'Loaded Patient: Sunita Devi (Headache)');
       setTimeout(() => onNext(), 350);
     }
   };
@@ -173,7 +173,7 @@ export const IdentifyStep: React.FC<IdentifyStepProps> = ({ language, onPatientI
                 👤 Sunita Devi (42 F)
               </div>
               <div className="text-[11px] text-teal-700 font-semibold mt-0.5">
-                Chronic Headache &bull; AYUSH Mode
+                Chronic Headache &bull; Routine OPD
               </div>
             </div>
             <ArrowRight className="w-4 h-4 text-teal-600 group-hover:translate-x-0.5 transition-transform" />

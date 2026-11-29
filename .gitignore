@@ -24,4 +24,12 @@ scratch/
 # Local persistent data directory
 data/
 
+# Local development TLS certificates & private keys (never commit)
+certs/
+*.pem
+*.key
+*.crt
+*.pfx
 
+
+.vercel

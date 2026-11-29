@@ -72,8 +72,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     id: 'ADMIN_MS_01',
     name: 'Dr. (Col.) S. K. Bhattacharya',
     designation: 'Medical Superintendent & HFR Nodal Officer',
-    hfrFacilityId: 'IN-DL-AIIA-00912',
-    facilityName: 'All India Institute of Ayurveda & Central Hospital',
+    hfrFacilityId: 'IN-DL-CENTRAL-00912',
+    facilityName: 'MediKiosk Central Hospital & Health Center',
     role: 'HOSPITAL_SUPERINTENDENT',
   };
 
@@ -279,7 +279,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               Enrolled Physicians (HPR)
             </div>
             <div className="text-2xl font-black text-white mt-1">{doctors.length}</div>
-            <div className="text-[10px] text-slate-400 mt-0.5">NMC &amp; AYUSH Registered</div>
+            <div className="text-[10px] text-slate-400 mt-0.5">NMC &amp; State Council Registered</div>
           </div>
 
           <div className="bg-white/5 backdrop-blur-xs border border-white/10 rounded-2xl p-3.5">
@@ -547,7 +547,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               ABDM Healthcare Professionals Registry (HPR) Sandbox Verification
             </h3>
             <p className="text-xs text-slate-500">
-              Direct live lookup simulator against the National Medical Commission (NMC), Delhi Medical Council, and AYUSH Central Council registry databases under the Ayushman Bharat Digital Mission.
+              Direct live lookup simulator against the National Medical Commission (NMC), Delhi Medical Council, and State Medical Council registry databases under the Ayushman Bharat Digital Mission.
             </p>
           </div>
 
@@ -731,11 +731,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             {[
               { chamber: 'Chamber 108', wing: 'Ground Floor (Emergency)', dept: 'General Medicine & Emergency Triage', defaultDoc: 'Dr. Alok Verma' },
-              { chamber: 'Chamber 204', wing: 'First Floor (AYUSH Wing)', dept: 'Kayachikitsa & AYUSH OPD', defaultDoc: 'Dr. Sneha Kulkarni' },
+              { chamber: 'Chamber 204', wing: 'First Floor (East Wing)', dept: 'General OPD & Internal Medicine', defaultDoc: 'Dr. Sneha Kulkarni' },
               { chamber: 'Chamber 102', wing: 'Ground Floor (ICU Annex)', dept: 'Cardiology & Critical Care', defaultDoc: 'Dr. Priya Nair' },
-              { chamber: 'Chamber 201', wing: 'First Floor (Surgical)', dept: 'Shalya Tantra / Surgery', defaultDoc: 'Unassigned (On Call)' },
+              { chamber: 'Chamber 201', wing: 'First Floor (Surgical)', dept: 'General & Minimally Invasive Surgery', defaultDoc: 'Unassigned (On Call)' },
               { chamber: 'Chamber 301', wing: 'Second Floor', dept: 'Pediatrics & Child Health', defaultDoc: 'Unassigned (On Call)' },
-              { chamber: 'Chamber 305', wing: 'Second Floor (Specialty)', dept: 'Panchakarma Specialty Clinic', defaultDoc: 'Unassigned' },
+              { chamber: 'Chamber 305', wing: 'Second Floor (Specialty)', dept: 'Dermatology & Allergy Clinic', defaultDoc: 'Unassigned' },
             ].map((room, idx) => (
               <div key={idx} className="p-4 bg-slate-50 rounded-2xl border border-slate-200 space-y-2">
                 <div className="flex items-center justify-between">

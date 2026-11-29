@@ -84,7 +84,7 @@ export const LanguageStep: React.FC<LanguageStepProps> = ({
 }) => {
   const handlePlayVoice = (e: React.MouseEvent, lang: LanguageCardData) => {
     e.stopPropagation();
-    SpeechService.speak(lang.sampleSpeech, lang.code === 'hi' ? 'hi' : 'en');
+    SpeechService.speak(lang.sampleSpeech, lang.code);
   };
 
   const currentLang = LANGUAGES.find((l) => l.code === selectedLanguage) || LANGUAGES[0];
@@ -106,10 +106,23 @@ export const LanguageStep: React.FC<LanguageStepProps> = ({
           &ldquo;Tell us how you feel. We will guide you.&rdquo;
         </p>
 
-        <p className="text-xs sm:text-sm font-medium text-slate-500 mt-2 max-w-md">
+        <div className="mt-3 max-w-2xl space-y-1.5 bg-teal-50/60 border border-teal-200/70 rounded-2xl px-4 py-3 text-center">
+          <p className="text-xs sm:text-sm font-semibold text-slate-800 leading-relaxed">
+            {isHindi
+              ? 'नमस्ते! मेडीकिओस्क में आपका स्वागत है। आप अपनी पसंदीदा भाषा में बोलकर अपनी स्वास्थ्य समस्या बता सकते हैं।'
+              : 'Namaste! Welcome to MediKiosk. You can tell me about your health problem by speaking in your preferred language.'}
+          </p>
+          <p className="text-xs font-medium text-slate-600 leading-relaxed">
+            {isHindi
+              ? 'Namaste! Welcome to MediKiosk. You can tell me about your health problem by speaking in your preferred language.'
+              : 'नमस्ते! मेडीकिओस्क में आपका स्वागत है। आप अपनी पसंदीदा भाषा में बोलकर अपनी स्वास्थ्य समस्या बता सकते हैं।'}
+          </p>
+        </div>
+
+        <p className="text-xs sm:text-sm font-medium text-slate-500 mt-2.5 max-w-md">
           {isHindi
-            ? 'अपनी पसंद की भाषा चुनें &bull; आप बोलकर या छूकर जवाब दे सकते हैं'
-            : 'Choose your preferred language &bull; You can speak naturally or tap the screen'}
+            ? 'अपनी पसंद की भाषा चुनें • आप बोलकर या छूकर जवाब दे सकते हैं'
+            : 'Choose your preferred language • You can speak naturally or tap the screen'}
         </p>
       </div>
 
@@ -126,12 +139,12 @@ export const LanguageStep: React.FC<LanguageStepProps> = ({
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault();
                   onSelect(lang.code);
-                  SpeechService.speak(lang.sampleSpeech, lang.code === 'hi' ? 'hi' : 'en');
+                  SpeechService.speak(lang.sampleSpeech, lang.code);
                 }
               }}
               onClick={() => {
                 onSelect(lang.code);
-                SpeechService.speak(lang.sampleSpeech, lang.code === 'hi' ? 'hi' : 'en');
+                SpeechService.speak(lang.sampleSpeech, lang.code);
               }}
               className={`relative p-5 rounded-2xl text-left transition-all duration-200 flex flex-col justify-between h-34 select-none cursor-pointer border ${
                 isSelected

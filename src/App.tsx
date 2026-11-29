@@ -84,17 +84,23 @@ export default function App() {
   };
 
   const handleDoctorLogout = () => {
+    api.logout().catch(() => {});
     setAuthenticatedDoctor(null);
     setCurrentView('PATIENT');
   };
 
   const handleAdminLogout = () => {
+    api.logout().catch(() => {});
     setAuthenticatedAdmin(null);
     setCurrentView('PATIENT');
   };
 
   return (
-    <div className="min-h-screen bg-slate-100 flex flex-col font-sans text-slate-900 selection:bg-emerald-200">
+    <div className={`min-h-screen flex flex-col font-sans ${
+      currentView === 'PATIENT'
+        ? 'bg-[#FAF9F6] text-[#2D312E] selection:bg-[#8BA888]/30 selection:text-[#1F2922]'
+        : 'bg-slate-100 text-slate-900 selection:bg-emerald-200'
+    }`}>
       {/* Institutional Top Header */}
       <Header
         currentView={currentView}

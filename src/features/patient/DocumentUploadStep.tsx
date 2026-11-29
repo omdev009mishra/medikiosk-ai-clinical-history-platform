@@ -39,11 +39,11 @@ export const DocumentUploadStep: React.FC<DocumentUploadStepProps> = ({
   const [previewDoc, setPreviewDoc] = useState<DocumentRecord | null>(null);
 
   // Quick Demo Samples
-  const handleLoadSample = async (type: 'LIPID_REPORT' | 'AIIA_PRESCRIPTION') => {
+  const handleLoadSample = async (type: 'LIPID_REPORT' | 'OPD_PRESCRIPTION') => {
     setUploading(true);
     try {
       if (type === 'LIPID_REPORT') {
-        const sampleText = `METROPOLIS HEALTHCARE & AIIA LAB REPORT
+        const sampleText = `METROPOLIS HEALTHCARE LAB REPORT
 Patient Name: ${encounter.patientId} | Date: 15-Aug-2026
 TEST NAME               RESULT    UNIT     REFERENCE RANGE   STATUS
 Serum Total Cholesterol 248       mg/dL    < 200 mg/dL       HIGH
@@ -69,18 +69,17 @@ Impression: Mixed dyslipidemia with atherogenic risk.`;
           setPreviewDoc(res.data.document);
         }
       } else {
-        const sampleRx = `ALL INDIA INSTITUTE OF AYURVEDA (AIIA) OPD
-Department of Kayachikitsa | Date: 12-May-2026
-Diagnosis: Ardhavabhedaka / Vata-Pitta Shiroroga (Migraine)
+        const sampleRx = `CENTRAL HOSPITAL OPD CLINIC
+Department of Internal Medicine | Date: 12-May-2026
+Diagnosis: Migraine / Tension Headache
 Rx:
-1. Cap. Brahmi Rasayana - 500mg BD with warm milk (60 days)
-2. Pathyadi Kwatha - 20ml BD with equal warm water before meals (30 days)
-3. Tab. Sutshekhar Rasa - 1 tab BD after food
-Advice: Avoid direct sunlight (Atapa), avoid spicy fried food (Vidahi Ahara).`;
+1. Tab. Naproxen - 500mg SOS after food
+2. Tab. Propranolol - 40mg OD morning (30 days)
+Advice: Avoid direct screen glare, maintain regular sleep schedule, adequate hydration.`;
 
         const res = await api.uploadDocument(encounter.id, {
           documentType: 'PRESCRIPTION',
-          fileName: 'AIIA_Prescription.jpg',
+          fileName: 'OPD_Prescription.jpg',
           rawText: sampleRx,
         });
 
@@ -247,10 +246,10 @@ Advice: Avoid direct sunlight (Atapa), avoid spicy fried food (Vidahi Ahara).`;
 
               <button
                 type="button"
-                onClick={() => handleLoadSample('AIIA_PRESCRIPTION')}
+                onClick={() => handleLoadSample('OPD_PRESCRIPTION')}
                 className="p-3 bg-white hover:bg-teal-50 border border-slate-200 hover:border-teal-300 rounded-xl text-left text-xs font-bold text-slate-900 transition-colors flex items-center justify-between cursor-pointer"
               >
-                <span>📄 AIIA Ayurvedic Prescription</span>
+                <span>📄 Hospital OPD Prescription</span>
                 <span className="text-[10px] text-teal-700 font-semibold">Load</span>
               </button>
             </div>

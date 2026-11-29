@@ -1,4 +1,6 @@
 import { Router, Request, Response } from 'express';
+import fs from 'fs';
+import path from 'path';
 import { clinicalStore } from '../db/store';
 import { getNextQuestion, processAnswer, processClinicalTurn } from '../services/clinicalEngine';
 import { evaluateRedFlags } from '../rules/redFlags';
@@ -25,6 +27,21 @@ import { StandardizedQuestion } from '../types/interview';
 import { getNextMedicalQuestion, generateMedicalSummary } from '../services/medicalInterrogation';
 import { hybridSyncService } from '../services/syncService';
 import { dbClient } from '../db/dbClient';
+import { sqlitePrototypeStore } from '../db/sqlitePrototypeStore';
+import {
+  OperatingMode,
+  processDeterministicTurn,
+  evaluateConsentUtterance,
+  applyStructuredCorrection,
+  generateConfirmationSummary,
+  DEMO_SCENARIOS,
+  getBharatSystemStatus,
+  indicConformerAdapter,
+  indicTtsAdapter,
+  indicTrans2Adapter,
+} from '../services/ai4bharat';
+import { authenticateToken, optionalAuth, AuthenticatedRequest } from '../middleware/authMiddleware';
+import { requireDoctor, requireAdmin, requireStaff } from '../middleware/roleMiddleware';
 
 export const apiRouter = Router();
 
@@ -274,7 +291,7 @@ apiRouter.get('/speech/pipecat/status', async (_req: Request, res: Response) => 
 
 apiRouter.post('/speech/tts', async (req: Request, res: Response) => {
   try {
-    const { text, language = 'hi', gender = 'female' } = req.body;
+    const { text, language = 'en', gender = 'female', voice } = req.body;
     if (!text || typeof text !== 'string' || !text.trim()) {
       return res.status(400).json({
         success: false,
@@ -282,7 +299,13 @@ apiRouter.post('/speech/tts', async (req: Request, res: Response) => {
       });
     }
 
-    const result = await synthesizeSpeech(text.trim(), language, gender);
+    const result = await synthesizeSpeech(text.trim(), language, gender, voice);
+    if (result.useBrowserFallback) {
+      return res.json({
+        success: true,
+        data: result,
+      });
+    }
     if (!result.success) {
       return res.status(500).json({
         success: false,
@@ -303,8 +326,24 @@ apiRouter.post('/speech/tts', async (req: Request, res: Response) => {
   }
 });
 
+apiRouter.get('/speech/audio-samples', async (req: Request, res: Response) => {
+  try {
+    const manifestPath = path.join(process.cwd(), 'public', 'audio-samples', 'manifest.json');
+    if (fs.existsSync(manifestPath)) {
+      const data = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      return res.json({ success: true, samples: data });
+    }
+    res.json({ success: true, samples: [] });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 // ==========================================
 // 2. Authentication & Identification
+// ==========================================
+// ==========================================
+// Authentication & Security Cookies
 // ==========================================
 const isSecureRequest = (req: Request): boolean => {
   return (
@@ -317,14 +356,16 @@ const isSecureRequest = (req: Request): boolean => {
 
 const setAuthCookie = (res: Response, req: Request, token: string) => {
   const isSecure = isSecureRequest(req);
+  const isCrossSite = process.env.CROSS_SITE_COOKIES === 'true';
+  const sameSite = isCrossSite ? 'None' : 'Lax';
   const cookieFlags = [
     `auth_token=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    `SameSite=${sameSite}`,
     'Max-Age=86400',
   ];
-  if (isSecure) {
+  if (isSecure || isCrossSite) {
     cookieFlags.push('Secure');
   }
   res.setHeader('Set-Cookie', cookieFlags.join('; '));
@@ -332,26 +373,41 @@ const setAuthCookie = (res: Response, req: Request, token: string) => {
 
 const clearAuthCookie = (res: Response, req: Request) => {
   const isSecure = isSecureRequest(req);
+  const isCrossSite = process.env.CROSS_SITE_COOKIES === 'true';
+  const sameSite = isCrossSite ? 'None' : 'Lax';
   const cookieFlags = [
     'auth_token=',
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    `SameSite=${sameSite}`,
     'Max-Age=0',
     'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
   ];
-  if (isSecure) {
+  if (isSecure || isCrossSite) {
     cookieFlags.push('Secure');
   }
   res.setHeader('Set-Cookie', cookieFlags.join('; '));
 };
 
 apiRouter.post('/auth/login', async (req: Request, res: Response) => {
+  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || 'anonymous';
+  const rateCheck = authService.checkRateLimit(`login:${clientIp}`);
+  if (!rateCheck.allowed) {
+    return res.status(429).json({
+      success: false,
+      error: {
+        code: 'RATE_LIMIT_EXCEEDED',
+        message: `Too many login attempts. Please wait ${rateCheck.retryAfterSeconds} seconds before trying again.`,
+      },
+    });
+  }
+
   const { role, pin, doctorId, email, password } = req.body;
 
-  if (email) {
-    const authResult = await authService.authenticateUser(email, password || pin || '1234');
+  if (email && password) {
+    const authResult = await authService.authenticateUser(email, password);
     if (authResult) {
+      authService.recordSuccessfulLogin(`login:${clientIp}`);
       clinicalStore.logAudit(authResult.user.name, 'DOCTOR', 'DOCTOR_LOGIN', 'AuthSession', authResult.user.id);
       setAuthCookie(res, req, authResult.token);
       return res.json({
@@ -375,13 +431,21 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
         });
       }
 
-      if (pin && doctor.pin && pin !== doctor.pin && pin !== '1234') {
+      const expectedDoctorPin = (process.env.DOCTOR_DEFAULT_PIN || '4829').trim();
+      const isPinValid = pin && (pin === expectedDoctorPin || authService.verifyPassword(pin, doctor.pin || expectedDoctorPin));
+
+      if (!isPinValid) {
+        const failState = authService.recordFailedLogin(`login:${clientIp}`);
         return res.status(401).json({
           success: false,
-          error: { message: 'Invalid Clinical PIN. Please enter correct 4-digit PIN.' },
+          error: {
+            message: 'Invalid Clinical PIN. Please enter correct 4-digit PIN.',
+            remainingAttempts: failState.remainingAttempts,
+          },
         });
       }
 
+      authService.recordSuccessfulLogin(`login:${clientIp}`);
       clinicalStore.logAudit(doctor.name, 'DOCTOR', 'DOCTOR_LOGIN', 'AuthSession', docId);
       const token = authService.generateToken({
         userId: doctor.id,
@@ -390,18 +454,21 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
         role: 'DOCTOR',
       });
       setAuthCookie(res, req, token);
+      const { pin: _p, ...safeDoctor } = doctor as any;
       return res.json({
         success: true,
         token,
-        data: { user: { id: doctor.id, name: doctor.name, email: doctor.email || 'dr.verma@hospital.aiia.gov.in', role: 'DOCTOR' } },
-        doctor,
+        data: { user: safeDoctor },
+        doctor: safeDoctor,
       });
     }
   }
 
-  const patToken = `PAT_SESSION_${Date.now()}`;
-  setAuthCookie(res, req, patToken);
-  res.json({ success: true, token: patToken });
+  authService.recordFailedLogin(`login:${clientIp}`);
+  return res.status(401).json({
+    success: false,
+    error: { message: 'Authentication failed. Valid physician credentials required.' },
+  });
 });
 
 apiRouter.post('/auth/logout', (req: Request, res: Response) => {
@@ -432,15 +499,33 @@ apiRouter.post('/auth/logout', (req: Request, res: Response) => {
 
 // Admin Authentication
 apiRouter.post('/auth/admin/login', (req: Request, res: Response) => {
-  const { pin } = req.body;
-  // Default Admin PIN is '9999' or any 4+ digit valid key for demo
-  if (pin !== '9999' && pin !== '1234' && (pin || '').length < 4) {
-    return res.status(401).json({
+  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || 'anonymous';
+  const rateCheck = authService.checkRateLimit(`admin_login:${clientIp}`);
+  if (!rateCheck.allowed) {
+    return res.status(429).json({
       success: false,
-      error: { message: 'Invalid Admin Security Key. (Default: 9999)' },
+      error: {
+        code: 'RATE_LIMIT_EXCEEDED',
+        message: `Too many administrator login attempts. Please wait ${rateCheck.retryAfterSeconds} seconds.`,
+      },
     });
   }
 
+  const { pin } = req.body;
+  const expectedAdminPin = (process.env.ADMIN_DEFAULT_PIN || '7391').trim();
+
+  if (!pin || pin !== expectedAdminPin) {
+    const failState = authService.recordFailedLogin(`admin_login:${clientIp}`);
+    return res.status(401).json({
+      success: false,
+      error: {
+        message: 'Invalid Administrator Security PIN.',
+        remainingAttempts: failState.remainingAttempts,
+      },
+    });
+  }
+
+  authService.recordSuccessfulLogin(`admin_login:${clientIp}`);
   const adminUser = {
     id: 'ADMIN_MS_01',
     name: 'Dr. (Col.) S. K. Bhattacharya',
@@ -449,6 +534,14 @@ apiRouter.post('/auth/admin/login', (req: Request, res: Response) => {
     facilityName: 'All India Institute of Ayurveda & Central Hospital',
     role: 'HOSPITAL_SUPERINTENDENT',
   };
+
+  const token = authService.generateToken({
+    userId: adminUser.id,
+    name: adminUser.name,
+    email: 'admin@hospital.aiia.gov.in',
+    role: 'ADMIN',
+  });
+  setAuthCookie(res, req, token);
 
   clinicalStore.logAudit(
     adminUser.name,
@@ -461,7 +554,7 @@ apiRouter.post('/auth/admin/login', (req: Request, res: Response) => {
 
   res.json({
     success: true,
-    token: `ADMIN_JWT_${Date.now()}`,
+    token,
     admin: adminUser,
   });
 });
@@ -471,7 +564,9 @@ apiRouter.post('/auth/admin/login', (req: Request, res: Response) => {
 // ==========================================
 apiRouter.get('/doctors', (req: Request, res: Response) => {
   const doctors = clinicalStore.getAllDoctors();
-  res.json({ success: true, data: doctors });
+  // Never expose PINs or confidential credentials in doctor list
+  const safeDoctors = doctors.map(({ pin, ...safe }: any) => safe);
+  res.json({ success: true, data: safeDoctors });
 });
 
 apiRouter.get('/doctors/:doctorId', (req: Request, res: Response) => {
@@ -479,10 +574,11 @@ apiRouter.get('/doctors/:doctorId', (req: Request, res: Response) => {
   if (!doctor) {
     return res.status(404).json({ success: false, error: { message: 'Doctor not found in registry.' } });
   }
-  res.json({ success: true, data: doctor });
+  const { pin, ...safeDoctor } = doctor as any;
+  res.json({ success: true, data: safeDoctor });
 });
 
-apiRouter.post('/doctors', (req: Request, res: Response) => {
+apiRouter.post('/doctors', authenticateToken, requireAdmin, (req: Request, res: Response) => {
   const { name, regNo, hprId, department, chamber, role, council, qualification, phone, email, pin } = req.body;
   if (!name || !regNo || !department || !chamber) {
     return res.status(400).json({
@@ -490,6 +586,8 @@ apiRouter.post('/doctors', (req: Request, res: Response) => {
       error: { message: 'Physician Name, Registration No, Department, and OPD Chamber are required.' },
     });
   }
+
+  const initialPin = pin || (process.env.DOCTOR_DEFAULT_PIN || '4829').trim();
 
   const newDoctor = clinicalStore.registerDoctor({
     name: name.startsWith('Dr.') ? name : `Dr. ${name}`,
@@ -500,25 +598,27 @@ apiRouter.post('/doctors', (req: Request, res: Response) => {
     role: role || 'PHYSICIAN',
     council: council || 'National Medical Commission (NMC)',
     qualification: qualification || 'MBBS / MD',
-    phone: phone || '+91 98000 00000',
+    phone: phone || '+91 90000 00000',
     email: email || `${name.toLowerCase().replace(/[^a-z]/g, '')}@hospital.gov.in`,
-    pin: pin || '1234',
+    pin: initialPin,
     status: 'ACTIVE',
     avatarInitials: '',
   });
 
-  res.json({ success: true, data: newDoctor });
+  const { pin: _p, ...safeDoctor } = newDoctor as any;
+  res.json({ success: true, data: safeDoctor });
 });
 
-apiRouter.patch('/doctors/:doctorId', (req: Request, res: Response) => {
+apiRouter.patch('/doctors/:doctorId', authenticateToken, requireAdmin, (req: Request, res: Response) => {
   const updated = clinicalStore.updateDoctor(req.params.doctorId, req.body);
   if (!updated) {
     return res.status(404).json({ success: false, error: { message: 'Doctor not found.' } });
   }
-  res.json({ success: true, data: updated });
+  const { pin: _p, ...safeDoctor } = updated as any;
+  res.json({ success: true, data: safeDoctor });
 });
 
-apiRouter.delete('/doctors/:doctorId', (req: Request, res: Response) => {
+apiRouter.delete('/doctors/:doctorId', authenticateToken, requireAdmin, (req: Request, res: Response) => {
   const deleted = clinicalStore.deleteDoctor(req.params.doctorId);
   if (!deleted) {
     return res.status(404).json({ success: false, error: { message: 'Doctor not found.' } });
@@ -553,13 +653,13 @@ apiRouter.post('/hpr/verify', (req: Request, res: Response) => {
   }, 400);
 });
 
-apiRouter.get('/patients/search', async (req: Request, res: Response) => {
+apiRouter.get('/patients/search', authenticateToken, requireDoctor, async (req: Request, res: Response) => {
   const query = (req.query.query as string) || '';
   const patients = await patientService.searchPatients(query);
   res.json({ success: true, data: patients });
 });
 
-apiRouter.get('/patients', async (req: Request, res: Response) => {
+apiRouter.get('/patients', authenticateToken, requireDoctor, async (req: Request, res: Response) => {
   const query = (req.query.query as string) || '';
   const patients = await patientService.searchPatients(query);
   res.json({ success: true, data: patients });
@@ -633,7 +733,7 @@ apiRouter.post('/encounters', (req: Request, res: Response) => {
   res.json({ success: true, data: encounter });
 });
 
-apiRouter.get('/encounters', (req: Request, res: Response) => {
+apiRouter.get('/encounters', authenticateToken, requireDoctor, (req: Request, res: Response) => {
   const encounters = clinicalStore.getAllEncounters();
   res.json({ success: true, data: encounters });
 });
@@ -749,7 +849,7 @@ apiRouter.post('/encounters/:id/review-items/:reviewId/resolve', (req: Request, 
   res.json({ success: true, data: encounter.validation });
 });
 
-apiRouter.post('/encounters/:id/consent', (req: Request, res: Response) => {
+apiRouter.post('/encounters/:id/consent', async (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -767,8 +867,88 @@ apiRouter.post('/encounters/:id/consent', (req: Request, res: Response) => {
 
   clinicalStore.updateEncounter(encounter.id, { consent: encounter.consent });
   clinicalStore.logAudit(encounter.patientId, 'PATIENT', status === 'REVOKED' ? 'CONSENT_REVOKED' : 'CONSENT_GRANTED', 'ConsentRecord', encounter.id);
+  await sqlitePrototypeStore.upsertEncounter(encounter);
 
   res.json({ success: true, data: encounter.consent });
+});
+
+apiRouter.post('/encounters/:id/consent/voice', async (req: Request, res: Response) => {
+  const encounter = clinicalStore.getEncounter(req.params.id);
+  if (!encounter) {
+    return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
+  }
+
+  const { transcript = '', language, method } = req.body || {};
+  const effectiveLanguage = String(language || encounter.language || 'hi');
+  const evaluation = evaluateConsentUtterance(typeof transcript === 'string' ? transcript : '', effectiveLanguage);
+
+  if (evaluation.status === 'UNCLEAR') {
+    clinicalStore.logAudit(encounter.patientId, 'PATIENT', 'CONSENT_VOICE_UNCLEAR', 'ConsentRecord', encounter.id, {
+      transcript,
+      reason: evaluation.reason,
+    });
+    const message = effectiveLanguage.startsWith('hi')
+      ? 'आपकी सहमति स्पष्ट नहीं हो पाई। कृपया स्पष्ट रूप से "हाँ, मैं सहमत हूँ" या "नहीं" कहें।'
+      : 'Your consent was unclear. Please explicitly say "Yes, I agree" or "No" to proceed.';
+
+    return res.json({
+      success: true,
+      data: {
+        consentStatus: 'UNCLEAR',
+        granted: false,
+        confidence: evaluation.confidence,
+        reason: evaluation.reason,
+        message,
+        transcript: typeof transcript === 'string' ? transcript : '',
+        language: effectiveLanguage,
+      },
+    });
+  }
+
+  const now = new Date().toISOString();
+  encounter.consent = {
+    ...encounter.consent,
+    status: evaluation.status,
+    method: method || 'AUDIO_GUIDED',
+    language: effectiveLanguage as any,
+    grantedAt: evaluation.status === 'GRANTED' ? now : encounter.consent.grantedAt,
+    revokedAt: evaluation.status === 'REVOKED' ? now : null,
+  };
+
+  clinicalStore.updateEncounter(encounter.id, { consent: encounter.consent });
+  clinicalStore.logAudit(
+    encounter.patientId,
+    'PATIENT',
+    evaluation.status === 'REVOKED' ? 'CONSENT_REVOKED' : 'CONSENT_GRANTED',
+    'ConsentRecord',
+    encounter.id,
+    { method: encounter.consent.method, transcript, confidence: evaluation.confidence }
+  );
+  await sqlitePrototypeStore.upsertEncounter(encounter);
+
+  const granted = evaluation.status === 'GRANTED';
+  const message = granted
+    ? effectiveLanguage.startsWith('hi')
+      ? 'सहमति दर्ज हो गई है। अब हम आपकी स्वास्थ्य जानकारी शुरू करेंगे।'
+      : 'Consent recorded. We can now begin your health intake.'
+    : effectiveLanguage.startsWith('hi')
+      ? 'आपकी सहमति अस्वीकार कर दी गई है। आपकी जानकारी आगे साझा नहीं की जाएगी।'
+      : 'Consent declined. Your clinical data will not be recorded or shared.';
+
+  return res.json({
+    success: true,
+    data: {
+      consentStatus: evaluation.status,
+      granted,
+      confidence: evaluation.confidence,
+      reason: evaluation.reason,
+      message,
+      consent: encounter.consent,
+      encounter,
+      transcript,
+      language: effectiveLanguage,
+    },
+  });
 });
 
 // ==========================================
@@ -1037,6 +1217,7 @@ apiRouter.post('/encounters/:id/summary/generate', async (req: Request, res: Res
       summary: encounter.summary,
       status: encounter.status,
     });
+    await sqlitePrototypeStore.upsertEncounter(encounter);
 
     clinicalStore.logAudit(encounter.patientId, 'SYSTEM', 'AI_SUMMARY_GENERATED', 'AIClinicalSummary', summary.id);
 
@@ -1154,7 +1335,7 @@ apiRouter.post('/encounters/:id/summary/reject', (req: Request, res: Response) =
 // ==========================================
 // 7. Doctor Queue & Detailed Workstation View
 // ==========================================
-apiRouter.get('/doctor/encounters', (req: Request, res: Response) => {
+apiRouter.get('/doctor/encounters', authenticateToken, requireDoctor, (req: Request, res: Response) => {
   const encounters = clinicalStore.getAllEncounters();
   const queue = encounters.map((enc) => {
     const pat = clinicalStore.getPatient(enc.patientId);
@@ -1301,7 +1482,7 @@ const handleNotifyCasualtyStaff = (req: Request, res: Response) => {
 apiRouter.post('/encounters/:id/emergency/notify-staff', handleNotifyCasualtyStaff);
 apiRouter.post('/encounters/:id/casualty/notify-staff', handleNotifyCasualtyStaff);
 
-apiRouter.get('/doctor/encounters/:id', (req: Request, res: Response) => {
+apiRouter.get('/doctor/encounters/:id', authenticateToken, requireDoctor, (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -1327,7 +1508,7 @@ apiRouter.get('/encounters/:id/clinical-brief', (req: Request, res: Response) =>
   res.json({ success: true, data: brief });
 });
 
-apiRouter.get('/encounters/:id/audit-trail', (req: Request, res: Response) => {
+apiRouter.get('/encounters/:id/audit-trail', authenticateToken, requireDoctor, (req: Request, res: Response) => {
   const auditEvents = getEncounterAuditTrail(req.params.id);
   res.json({ success: true, data: auditEvents });
 });
@@ -1523,9 +1704,9 @@ apiRouter.post('/his/sync/:encounterId', async (req: Request, res: Response) => 
 });
 
 // ==========================================
-// 9. Audit Logs (DPDP Compliance & Tracing)
+// 9. Audit Logs (DPDP Compliance & Tracing) - Admin Protected
 // ==========================================
-apiRouter.get('/audit/logs', (req: Request, res: Response) => {
+apiRouter.get('/audit/logs', authenticateToken, requireAdmin, (req: Request, res: Response) => {
   const logs = clinicalStore.getAuditLogs(100);
   res.json({ success: true, data: logs });
 });
@@ -1534,9 +1715,7 @@ apiRouter.get('/audit/logs', (req: Request, res: Response) => {
 // 10. Phase 6 Endpoints (Patient, Encounter, Auth, Print, Dashboard)
 // ==========================================
 
-
-
-apiRouter.get('/patients/:id', async (req: Request, res: Response) => {
+apiRouter.get('/patients/:id', authenticateToken, requireDoctor, async (req: Request, res: Response) => {
   const patient = await patientService.getPatientById(req.params.id);
   if (!patient) {
     return res.status(404).json({ success: false, error: { message: 'Patient not found' } });
@@ -1544,7 +1723,7 @@ apiRouter.get('/patients/:id', async (req: Request, res: Response) => {
   res.json({ success: true, data: patient });
 });
 
-apiRouter.get('/patients/:id/history', async (req: Request, res: Response) => {
+apiRouter.get('/patients/:id/history', authenticateToken, requireDoctor, async (req: Request, res: Response) => {
   const history = await patientHistoryService.getPatientHistoryOverview(req.params.id);
   if (!history) {
     return res.status(404).json({ success: false, error: { message: 'Patient history not found' } });
@@ -1589,42 +1768,12 @@ apiRouter.get('/encounters/:id/print', async (req: Request, res: Response) => {
   res.send(html);
 });
 
-// Authentication & RBAC
-apiRouter.post('/auth/login', async (req: Request, res: Response) => {
-  const { email, password } = req.body;
-  const result = await authService.authenticateUser(email, password);
-  if (!result) {
-    return res.status(401).json({ success: false, error: { message: 'Invalid credentials or PIN' } });
-  }
-  res.json({ success: true, data: result });
+apiRouter.get('/auth/me', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+  res.json({ success: true, data: { user: req.user } });
 });
 
-apiRouter.get('/auth/me', (req: Request, res: Response) => {
-  const authHeader = req.headers['authorization'];
-  let token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.split(' ')[1] : req.headers['x-access-token'] as string;
-  if (!token && req.headers.cookie) {
-    const match = req.headers.cookie.match(/(?:^|;\s*)(?:auth_token|session_token|token)=([^;]+)/);
-    if (match) {
-      token = decodeURIComponent(match[1]);
-    }
-  }
-  if (!token) {
-    return res.json({
-      success: true,
-      data: {
-        user: { id: 'DOC_DR_VERMA', email: 'dr.verma@hospital.aiia.gov.in', name: 'Dr. Alok Verma', role: 'DOCTOR' },
-      },
-    });
-  }
-  const payload = authService.verifyToken(token);
-  if (!payload) {
-    return res.status(401).json({ success: false, error: { message: 'Invalid or expired token' } });
-  }
-  res.json({ success: true, data: { user: payload } });
-});
-
-// Hospital Dashboard Overview
-apiRouter.get('/dashboard/overview', async (req: Request, res: Response) => {
+// Hospital Dashboard Overview - Admin Protected
+apiRouter.get('/dashboard/overview', authenticateToken, requireAdmin, async (req: Request, res: Response) => {
   const overview = await dashboardService.getOverview();
   res.json({ success: true, data: overview });
 });
@@ -1639,7 +1788,7 @@ apiRouter.post('/encounters/:id/interview/start', async (req: Request, res: Resp
 });
 
 apiRouter.post('/encounters/:id/interview/respond', async (req: Request, res: Response) => {
-  const { answer, language = 'en', askedQuestionIds = [] } = req.body;
+  const { answer, language = 'en', askedQuestionIds = [], operatingMode } = req.body;
   if (!answer || typeof answer !== 'string') {
     return res.status(400).json({ success: false, error: { message: 'Patient answer is required.' } });
   }
@@ -1650,6 +1799,18 @@ apiRouter.post('/encounters/:id/interview/respond', async (req: Request, res: Re
     language,
     Array.isArray(askedQuestionIds) ? askedQuestionIds : []
   );
+
+  const enc = clinicalStore.getEncounter(req.params.id);
+  if (enc) {
+    if (operatingMode) {
+      (enc as any).operatingMode = operatingMode;
+    }
+    if (!(enc as any).chiefComplaintOriginal && (enc as any).structuredHistory?.chiefComplaintOriginal) {
+      (enc as any).chiefComplaintOriginal = (enc as any).structuredHistory.chiefComplaintOriginal;
+    }
+    await sqlitePrototypeStore.upsertEncounter(enc);
+  }
+
   res.json({ success: true, data: result });
 });
 
@@ -1699,6 +1860,10 @@ apiRouter.get('/encounters/:id/interview', async (req: Request, res: Response) =
 
 apiRouter.post('/encounters/:id/interview/complete', async (req: Request, res: Response) => {
   const completedState = await adaptiveInterviewService.completeInterview(req.params.id);
+  const enc = clinicalStore.getEncounter(req.params.id);
+  if (enc) {
+    await sqlitePrototypeStore.upsertEncounter(enc);
+  }
   const finishMsg = 'Clinical interview completed and structured.';
   const questionObj: StandardizedQuestion = {
     id: 'Q_COMPLETED',
@@ -1776,4 +1941,319 @@ apiRouter.post('/medical/summary', async (req: Request, res: Response) => {
     res.status(500).json({ error: error.message || 'Failed to generate summary' });
   }
 });
+
+// ==========================================
+// 13. Build for Bharat Voice-First & Zero-Key Endpoints
+// ==========================================
+apiRouter.get('/bharat/status', async (req: Request, res: Response) => {
+  try {
+    const modeQuery = typeof req.query.mode === 'string' ? req.query.mode : 'ai4bharat_local';
+    const requestedMode: OperatingMode =
+      modeQuery === 'browser_voice' || modeQuery === 'demo' ? modeQuery : 'ai4bharat_local';
+
+    const [bharatStatus, sqliteHealth, asrStatus, ttsStatus] = await Promise.all([
+      getBharatSystemStatus(requestedMode),
+      sqlitePrototypeStore.healthCheck(),
+      indicConformerAdapter.getStatus(),
+      indicTtsAdapter.getStatus(),
+    ]);
+
+    const zeroKeyMode = !process.env.GEMINI_API_KEY?.trim();
+
+    res.json({
+      success: true,
+      data: {
+        bharatReady: true,
+        zeroKeyMode,
+        zeroKeyClinicalEngineReady: true,
+        supportedLanguages: ['hi', 'en', 'hinglish', 'mr', 'bn', 'gu', 'ta', 'te'],
+        voiceModes: ['ai4bharat_local', 'browser_voice', 'demo'],
+        sqlite: sqliteHealth,
+        ...bharatStatus,
+        providers: {
+          ...bharatStatus.providers,
+          asr: asrStatus,
+          tts: ttsStatus,
+        },
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: { message: err?.message || 'Failed to inspect Build for Bharat status.' },
+    });
+  }
+});
+
+apiRouter.get('/bharat/demo/scenarios', (_req: Request, res: Response) => {
+  res.json({
+    success: true,
+    syntheticOnly: true,
+    data: DEMO_SCENARIOS,
+  });
+});
+
+apiRouter.post('/bharat/translate', async (req: Request, res: Response) => {
+  try {
+    const { text, sourceLanguage, targetLanguage, sourceLang, targetLang } = req.body || {};
+    if (!text || typeof text !== 'string' || !text.trim()) {
+      return res.status(400).json({
+        success: false,
+        error: { message: 'text is required for translation.' },
+      });
+    }
+
+    const src = String(sourceLanguage || sourceLang || 'hi');
+    const tgt = String(targetLanguage || targetLang || 'en');
+    const result = await indicTrans2Adapter.translate(text, src, tgt);
+
+    res.json({
+      success: result.success,
+      data: result,
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: { message: err?.message || 'Translation failed.' },
+    });
+  }
+});
+
+apiRouter.post('/encounters/:id/interview/confirm', async (req: Request, res: Response) => {
+  const encounter = clinicalStore.getEncounter(req.params.id);
+  if (!encounter) {
+    return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
+  }
+
+  const { action, field, value, transcript, language } = req.body || {};
+  if (action !== 'confirm' && action !== 'correct' && action !== 'repeat') {
+    return res.status(400).json({
+      success: false,
+      error: { message: "action must be one of 'confirm', 'correct', or 'repeat'." },
+    });
+  }
+
+  const effectiveLanguage = String(language || encounter.language || 'en');
+  const state = await adaptiveInterviewService.getOrCreateState(encounter.id, effectiveLanguage);
+  const currentStructured: Record<string, any> = {
+    ...((encounter as any).structuredHistory || {}),
+    ...(state.knownInformation || {}),
+  };
+
+  if (action === 'repeat') {
+    const confirmationSummary =
+      currentStructured.confirmationSummary || generateConfirmationSummary(currentStructured, effectiveLanguage);
+    const readBackMessage = effectiveLanguage.startsWith('hi')
+      ? `मैं फिर से दोहरा रहा हूँ—आपने बताया कि ${confirmationSummary}। क्या यह जानकारी सही है?`
+      : `Let me repeat that: You mentioned that you have had ${confirmationSummary}. Is that correct?`;
+
+    return res.json({
+      success: true,
+      data: {
+        action: 'repeat',
+        confirmed: false,
+        confirmationSummary,
+        readBackMessage,
+        structuredHistory: currentStructured,
+        encounter,
+      },
+    });
+  }
+
+  if (action === 'correct') {
+    let updatedStructured: Record<string, any>;
+    if (field && typeof field === 'string') {
+      updatedStructured = applyStructuredCorrection(
+        currentStructured,
+        field,
+        value !== undefined ? value : transcript ?? '',
+        effectiveLanguage
+      );
+    } else if (transcript && typeof transcript === 'string' && transcript.trim()) {
+      const turn = processDeterministicTurn({
+        history: [],
+        latestAnswer: transcript.trim(),
+        questionNumber: state.questionCount || 1,
+        structuredHistory: {
+          ...currentStructured,
+          awaitingConfirmation: true,
+          _lastAskedField: 'correction',
+        },
+        language: effectiveLanguage,
+      });
+      updatedStructured = {
+        ...(turn.structuredHistory || currentStructured),
+        confirmedByPatient: false,
+      };
+      updatedStructured.confirmationSummary = generateConfirmationSummary(updatedStructured, effectiveLanguage);
+    } else {
+      return res.status(400).json({
+        success: false,
+        error: { message: 'field/value or transcript is required when action is correct.' },
+      });
+    }
+
+    state.knownInformation = { ...updatedStructured };
+    state.updatedAt = new Date().toISOString();
+    (encounter as any).structuredHistory = updatedStructured;
+
+    if (updatedStructured.chiefComplaint) {
+      encounter.history.chiefComplaint = {
+        value: String(updatedStructured.chiefComplaint),
+        duration: String(
+          updatedStructured.duration ||
+            updatedStructured.onset ||
+            encounter.history.chiefComplaint?.duration ||
+            'Reported'
+        ),
+        source: 'PATIENT_VOICE',
+        confidence: 0.95,
+      };
+    }
+    if (updatedStructured.onset || updatedStructured.duration) {
+      encounter.history.hpi.onset = String(updatedStructured.onset || updatedStructured.duration);
+    }
+    if (Array.isArray(updatedStructured.associatedSymptoms)) {
+      encounter.history.hpi.associatedSymptoms = updatedStructured.associatedSymptoms;
+    }
+
+    clinicalStore.updateEncounter(encounter.id, {
+      history: encounter.history,
+      ...({ structuredHistory: updatedStructured } as any),
+    });
+    clinicalStore.logAudit(encounter.patientId, 'PATIENT', 'PATIENT_HISTORY_CORRECTED', 'ClinicalEncounter', encounter.id, {
+      field,
+      value,
+      transcript,
+    });
+    await sqlitePrototypeStore.upsertEncounter(encounter);
+
+    const confirmationSummary =
+      updatedStructured.confirmationSummary || generateConfirmationSummary(updatedStructured, effectiveLanguage);
+    const readBackMessage = effectiveLanguage.startsWith('hi')
+      ? `अपडेट किया गया विवरण: ${confirmationSummary}। क्या यह जानकारी सही है?`
+      : `Updated summary: You mentioned that you have had ${confirmationSummary}. Is that correct?`;
+
+    return res.json({
+      success: true,
+      data: {
+        action: 'correct',
+        confirmed: false,
+        confirmationSummary,
+        readBackMessage,
+        structuredHistory: updatedStructured,
+        encounter,
+      },
+    });
+  }
+
+  // action === 'confirm'
+  const confirmationSummary =
+    currentStructured.confirmationSummary || generateConfirmationSummary(currentStructured, effectiveLanguage);
+  const updatedStructured: Record<string, any> = {
+    ...currentStructured,
+    confirmedByPatient: true,
+    awaitingConfirmation: false,
+    confirmationSummary,
+  };
+  delete updatedStructured._lastAskedField;
+
+  state.knownInformation = { ...updatedStructured };
+  state.updatedAt = new Date().toISOString();
+  (encounter as any).structuredHistory = updatedStructured;
+
+  clinicalStore.updateEncounter(encounter.id, {
+    history: encounter.history,
+    ...({ structuredHistory: updatedStructured } as any),
+  });
+  clinicalStore.logAudit(encounter.patientId, 'PATIENT', 'PATIENT_HISTORY_CONFIRMED', 'ClinicalEncounter', encounter.id);
+  await sqlitePrototypeStore.upsertEncounter(encounter);
+
+  return res.json({
+    success: true,
+    data: {
+      action: 'confirm',
+      confirmed: true,
+      confirmedByPatient: true,
+      confirmationSummary,
+      structuredHistory: updatedStructured,
+      encounter,
+    },
+  });
+});
+
+apiRouter.get('/encounters/:id/export-json', async (req: Request, res: Response) => {
+  const encounter = clinicalStore.getEncounter(req.params.id);
+  if (!encounter) {
+    return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
+  }
+
+  const state = await adaptiveInterviewService.getOrCreateState(encounter.id, encounter.language);
+  const sh: Record<string, any> = {
+    ...((encounter as any).structuredHistory || {}),
+    ...(state.knownInformation || {}),
+  };
+
+  const preferredLanguage = encounter.language || 'en';
+  const consentStatus = encounter.consent?.status || 'PENDING';
+  const chiefComplaint = String(sh.chiefComplaint || encounter.history?.chiefComplaint?.value || '');
+  const chiefComplaintOriginal = String(
+    (encounter as any).chiefComplaintOriginal ||
+      sh.chiefComplaintOriginal ||
+      encounter.history?.chiefComplaint?.value ||
+      ''
+  );
+  const symptomOnset = String(sh.onset || encounter.history?.hpi?.onset || '');
+  const duration = String(sh.duration || encounter.history?.chiefComplaint?.duration || '');
+  const severity = String(
+    sh.severity ?? (encounter.history?.hpi?.severity !== undefined ? encounter.history.hpi.severity : '')
+  );
+  const progression = String(sh.progression || '');
+  const associatedSymptoms: string[] = Array.isArray(sh.associatedSymptoms)
+    ? sh.associatedSymptoms
+    : encounter.history?.hpi?.associatedSymptoms || [];
+  const medicationHistory: string[] = Array.isArray(sh.medications)
+    ? sh.medications
+    : (encounter.history?.medications || []).map((m) => m.name).filter(Boolean);
+  const patientConfirmedSummary = sh.confirmedByPatient
+    ? sh.confirmationSummary || generateConfirmationSummary(sh, preferredLanguage)
+    : null;
+  const redFlagWarnings: string[] = Array.from(
+    new Set([
+      ...(Array.isArray(sh.redFlags) ? sh.redFlags : []),
+      ...(encounter.alerts || []).map((a) => a.description || a.title).filter(Boolean),
+    ])
+  );
+  const operatingMode: OperatingMode | string =
+    (encounter as any).operatingMode ||
+    (process.env.INDICCONFORMER_ENDPOINT?.trim() ? 'ai4bharat_local' : 'browser_voice');
+
+  const exportPayload = {
+    encounterId: encounter.id,
+    patientId: encounter.patientId,
+    preferredLanguage,
+    consentStatus,
+    chiefComplaint,
+    chiefComplaintOriginal,
+    symptomOnset,
+    duration,
+    severity,
+    progression,
+    associatedSymptoms,
+    medicationHistory,
+    confirmedByPatient: Boolean(sh.confirmedByPatient),
+    patientConfirmedSummary,
+    redFlagWarnings,
+    nonDiagnosticNotice:
+      'Structured patient-reported clinical history for healthcare worker review. Not a medical diagnosis.',
+    operatingMode,
+  };
+
+  res.json({
+    success: true,
+    data: exportPayload,
+    ...exportPayload,
+  });
+});
+
 
