@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { Router, Request, Response } from 'express';
@@ -10,6 +11,7 @@ import { abdmService, mapEncounterToFHIR } from '../services/abdmService';
 import { hospitalIntegrationService } from '../services/hisService';
 import { DocumentRecord } from '../types/clinical';
 import { checkOllamaHealth } from '../ai/ollama';
+import { getAIProviderStatus } from '../ai/provider';
 import { checkSpeechServiceHealth, transcribeAudio, synthesizeSpeech, checkPipecatStatus } from '../services/speechService';
 import { checkOCRServiceHealth } from '../services/ocrService';
 import { runValidationPipeline } from '../services/clinicalValidationPipeline';
@@ -41,7 +43,7 @@ import {
   indicTrans2Adapter,
 } from '../services/ai4bharat';
 import { authenticateToken, optionalAuth, AuthenticatedRequest } from '../middleware/authMiddleware';
-import { requireDoctor, requireAdmin, requireStaff } from '../middleware/roleMiddleware';
+import { requireDoctor, requireAdmin, requireStaff, requirePatientAccess, requireEncounterAccess } from '../middleware/roleMiddleware';
 
 export const apiRouter = Router();
 
@@ -49,15 +51,17 @@ export const apiRouter = Router();
 // 1. Health & Config
 // ==========================================
 apiRouter.get('/health', async (req: Request, res: Response) => {
-  const aiHealth = await checkOllamaHealth();
+  const aiStatus = await getAIProviderStatus();
   const speechHealth = await checkSpeechServiceHealth();
   const ocrHealth = await checkOCRServiceHealth();
-  const dbHealth = await dbClient.checkHealth();
+  const dbHealth = await dbClient.checkHealth({
+    activePatients: clinicalStore.getAllPatients().length,
+    activeEncounters: clinicalStore.getAllEncounters().length,
+  });
   const syncStatus = hybridSyncService.getSyncStatus();
 
   const overallStatus =
-    dbHealth.status !== 'degraded' &&
-    (speechHealth.status === 'healthy' || speechHealth.status === 'ok')
+    dbHealth.connected && dbHealth.status === 'healthy'
       ? 'healthy'
       : 'degraded';
 
@@ -69,6 +73,7 @@ apiRouter.get('/health', async (req: Request, res: Response) => {
     mode: syncStatus.mode,
     isOnline: syncStatus.isOnline,
     database: dbHealth,
+    aiStatus,
     speechStatus: speechHealth,
     ocrStatus: ocrHealth,
     syncStatus,
@@ -77,8 +82,14 @@ apiRouter.get('/health', async (req: Request, res: Response) => {
 });
 
 apiRouter.get('/ready', async (req: Request, res: Response) => {
-  const dbHealth = await dbClient.checkHealth();
-  const isCloud = process.env.DEPLOYMENT_MODE === 'CLOUD' || process.env.DEPLOYMENT_MODE === 'CENTRAL_CLOUD';
+  const dbHealth = await dbClient.checkHealth({
+    activePatients: clinicalStore.getAllPatients().length,
+    activeEncounters: clinicalStore.getAllEncounters().length,
+  });
+  const isCloud =
+    process.env.DEPLOYMENT_MODE === 'CLOUD' ||
+    process.env.DEPLOYMENT_MODE === 'CENTRAL_CLOUD' ||
+    process.env.REQUIRE_POSTGRES === 'true';
 
   // Verify whether local file-backed storage is genuinely usable (read/write accessible and store initialized)
   const isFileStoreGenuinelyUsable = (): boolean => {
@@ -94,9 +105,9 @@ apiRouter.get('/ready', async (req: Request, res: Response) => {
     }
   };
 
-  // In cloud deployment, require active PostgreSQL connectivity.
+  // In cloud/mandatory-PostgreSQL deployment, require active PostgreSQL connectivity.
   // In local/hospital/standalone mode, allow verified file-backed storage as ready.
-  const isReady = dbHealth.connected || (!isCloud && dbHealth.provider === 'file_backed' && isFileStoreGenuinelyUsable());
+  const isReady = dbHealth.connected && (dbHealth.provider === 'postgresql' || (!isCloud && isFileStoreGenuinelyUsable()));
 
   if (isReady) {
     res.status(200).json({
@@ -116,17 +127,36 @@ apiRouter.get('/ready', async (req: Request, res: Response) => {
   }
 });
 
-apiRouter.get('/sync/status', (req: Request, res: Response) => {
+function isValidSyncRequest(req: AuthenticatedRequest): boolean {
+  const configuredSecret = process.env.SYNC_SHARED_SECRET?.trim() || '';
+  const suppliedSecret = (req.headers['x-sync-secret'] as string)?.trim() || '';
+  if (configuredSecret && suppliedSecret) {
+    const a = Buffer.from(configuredSecret);
+    const b = Buffer.from(suppliedSecret);
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      return true;
+    }
+  }
+  const token =
+    (req.headers['authorization']?.startsWith('Bearer ') ? req.headers['authorization'].slice(7).trim() : '') ||
+    (req.headers['x-access-token'] as string)?.trim() ||
+    '';
+  if (!token) return false;
+  const payload = authService.verifyToken(token);
+  return Boolean(payload && (payload.role === 'DOCTOR' || payload.role === 'ADMIN' || payload.role === 'KIOSK_OPERATOR'));
+}
+
+apiRouter.get('/sync/status', authenticateToken, requireDoctor, (req: Request, res: Response) => {
   const status = hybridSyncService.getSyncStatus();
   res.json({ success: true, data: status });
 });
 
-apiRouter.post('/sync/trigger', async (req: Request, res: Response) => {
+apiRouter.post('/sync/trigger', authenticateToken, requireDoctor, async (req: Request, res: Response) => {
   const result = await hybridSyncService.processSyncQueue();
   res.json({ success: true, data: result, syncStatus: hybridSyncService.getSyncStatus() });
 });
 
-apiRouter.post('/sync/resolve', (req: Request, res: Response) => {
+apiRouter.post('/sync/resolve', authenticateToken, requireDoctor, (req: Request, res: Response) => {
   const { syncId, resolution, mergedPayload, doctorId } = req.body;
   if (!syncId || !resolution) {
     return res.status(400).json({ success: false, error: { message: 'syncId and resolution are required.' } });
@@ -135,7 +165,14 @@ apiRouter.post('/sync/resolve', (req: Request, res: Response) => {
   res.json({ success: resolved });
 });
 
-apiRouter.post('/sync/ingest', async (req: Request, res: Response) => {
+apiRouter.post('/sync/ingest', async (req: AuthenticatedRequest, res: Response) => {
+  if (!isValidSyncRequest(req)) {
+    return res.status(401).json({
+      success: false,
+      error: { message: 'Authentication or valid X-Sync-Secret required for sync ingest.' },
+    });
+  }
+
   const idempotencyKey = (req.headers['idempotency-key'] as string) || req.body?.idempotencyKey;
   if (idempotencyKey) {
     const cached = clinicalStore.getIdempotentResult(idempotencyKey);
@@ -152,18 +189,22 @@ apiRouter.post('/sync/ingest', async (req: Request, res: Response) => {
   let result: any;
   if (entityType === 'Patient') {
     result = clinicalStore.createPatient(payload);
+    await clinicalStore.persistPatient(result);
   } else if (entityType === 'Encounter') {
     const existing = clinicalStore.getEncounter(entityId);
     if (existing) {
       result = clinicalStore.updateEncounter(entityId, payload);
+      if (result) await clinicalStore.persistEncounter(result);
     } else {
       result = clinicalStore.createEncounter(payload);
+      await clinicalStore.persistEncounter(result);
     }
   } else if (entityType === 'Summary') {
     const enc = clinicalStore.getEncounter(entityId);
     if (enc) {
       enc.summary = payload;
       clinicalStore.updateEncounter(entityId, { summary: payload });
+      await clinicalStore.persistEncounter(enc);
       result = payload;
     }
   } else {
@@ -172,17 +213,20 @@ apiRouter.post('/sync/ingest', async (req: Request, res: Response) => {
 
   if (idempotencyKey) {
     clinicalStore.setIdempotentResult(idempotencyKey, result);
+    await clinicalStore.persistIdempotency(idempotencyKey, result);
   }
 
   res.json({ success: true, data: result });
 });
 
 apiRouter.get('/health/ai', async (req: Request, res: Response) => {
-  const aiHealth = await checkOllamaHealth();
+  const aiStatus = await getAIProviderStatus();
+  const ollamaHealth = await checkOllamaHealth();
   res.json({
     success: true,
     backendStatus: 'ok',
-    ...aiHealth,
+    ...aiStatus,
+    ollama: ollamaHealth,
     timestamp: new Date().toISOString(),
   });
 });
@@ -295,7 +339,7 @@ apiRouter.post('/speech/transcribe', upload.single('audio'), async (req: Request
     }
 
     console.log('[SPEECH DEBUG] Pipecat turn response received');
-    console.log(`[SPEECH DEBUG] Transcript: "${result.text}"`);
+    console.log(`[SPEECH DEBUG] Transcript generated (chars: ${result.text?.length || 0})`);
 
     res.json({
       success: true,
@@ -462,8 +506,20 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
         });
       }
 
-      const expectedDoctorPin = (process.env.DOCTOR_DEFAULT_PIN || '4829').trim();
-      const isPinValid = pin && (pin === expectedDoctorPin || authService.verifyPassword(pin, doctor.pin || expectedDoctorPin));
+      const configuredDefaultPin = process.env.DOCTOR_DEFAULT_PIN?.trim() || '';
+      const storedPin = doctor.pin?.trim() || '';
+      if (!storedPin && !configuredDefaultPin) {
+        return res.status(503).json({
+          success: false,
+          error: { message: 'Doctor PIN authentication is not configured on this server. Set DOCTOR_DEFAULT_PIN or assign a doctor PIN via Admin.' },
+        });
+      }
+
+      const isPinValid = Boolean(
+        pin &&
+        ((storedPin && authService.verifyPassword(pin, storedPin)) ||
+          (configuredDefaultPin && authService.verifyPassword(pin, configuredDefaultPin)))
+      );
 
       if (!isPinValid) {
         const failState = authService.recordFailedLogin(`login:${clientIp}`);
@@ -543,9 +599,15 @@ apiRouter.post('/auth/admin/login', (req: Request, res: Response) => {
   }
 
   const { pin } = req.body;
-  const expectedAdminPin = (process.env.ADMIN_DEFAULT_PIN || '7391').trim();
+  const expectedAdminPin = process.env.ADMIN_DEFAULT_PIN?.trim() || '';
+  if (!expectedAdminPin) {
+    return res.status(503).json({
+      success: false,
+      error: { message: 'Admin PIN authentication is not configured on this server. Set ADMIN_DEFAULT_PIN in environment.' },
+    });
+  }
 
-  if (!pin || pin !== expectedAdminPin) {
+  if (!pin || !authService.verifyPassword(String(pin), expectedAdminPin)) {
     const failState = authService.recordFailedLogin(`admin_login:${clientIp}`);
     return res.status(401).json({
       success: false,
@@ -593,23 +655,27 @@ apiRouter.post('/auth/admin/login', (req: Request, res: Response) => {
 // ==========================================
 // 2.1 Healthcare Professionals (HPR) & Admin Registry
 // ==========================================
-apiRouter.get('/doctors', (req: Request, res: Response) => {
+apiRouter.get('/doctors', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
   const doctors = clinicalStore.getAllDoctors();
-  // Never expose PINs or confidential credentials in doctor list
-  const safeDoctors = doctors.map(({ pin, ...safe }: any) => safe);
+  const isStaff = req.user && (req.user.role === 'DOCTOR' || req.user.role === 'ADMIN');
+  // Never expose PINs; restrict phone/email to authenticated staff
+  const safeDoctors = doctors.map(({ pin, phone, email, ...publicFields }: any) =>
+    isStaff ? { ...publicFields, phone, email } : publicFields
+  );
   res.json({ success: true, data: safeDoctors });
 });
 
-apiRouter.get('/doctors/:doctorId', (req: Request, res: Response) => {
+apiRouter.get('/doctors/:doctorId', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
   const doctor = clinicalStore.getDoctor(req.params.doctorId);
   if (!doctor) {
     return res.status(404).json({ success: false, error: { message: 'Doctor not found in registry.' } });
   }
-  const { pin, ...safeDoctor } = doctor as any;
-  res.json({ success: true, data: safeDoctor });
+  const isStaff = req.user && (req.user.role === 'DOCTOR' || req.user.role === 'ADMIN');
+  const { pin, phone, email, ...publicFields } = doctor as any;
+  res.json({ success: true, data: isStaff ? { ...publicFields, phone, email } : publicFields });
 });
 
-apiRouter.post('/doctors', authenticateToken, requireAdmin, (req: Request, res: Response) => {
+apiRouter.post('/doctors', authenticateToken, requireAdmin, async (req: Request, res: Response) => {
   const { name, regNo, hprId, department, chamber, role, council, qualification, phone, email, pin } = req.body;
   if (!name || !regNo || !department || !chamber) {
     return res.status(400).json({
@@ -618,7 +684,13 @@ apiRouter.post('/doctors', authenticateToken, requireAdmin, (req: Request, res: 
     });
   }
 
-  const initialPin = pin || (process.env.DOCTOR_DEFAULT_PIN || '4829').trim();
+  const initialPin = (pin || process.env.DOCTOR_DEFAULT_PIN || '').trim();
+  if (!initialPin || initialPin.length < 4) {
+    return res.status(400).json({
+      success: false,
+      error: { message: 'A clinical PIN (minimum 4 characters) is required when registering a doctor.' },
+    });
+  }
 
   const newDoctor = clinicalStore.registerDoctor({
     name: name.startsWith('Dr.') ? name : `Dr. ${name}`,
@@ -635,25 +707,28 @@ apiRouter.post('/doctors', authenticateToken, requireAdmin, (req: Request, res: 
     status: 'ACTIVE',
     avatarInitials: '',
   });
+  await clinicalStore.persistDoctor(newDoctor);
 
   const { pin: _p, ...safeDoctor } = newDoctor as any;
   res.json({ success: true, data: safeDoctor });
 });
 
-apiRouter.patch('/doctors/:doctorId', authenticateToken, requireAdmin, (req: Request, res: Response) => {
+apiRouter.patch('/doctors/:doctorId', authenticateToken, requireAdmin, async (req: Request, res: Response) => {
   const updated = clinicalStore.updateDoctor(req.params.doctorId, req.body);
   if (!updated) {
     return res.status(404).json({ success: false, error: { message: 'Doctor not found.' } });
   }
+  await clinicalStore.persistDoctor(updated);
   const { pin: _p, ...safeDoctor } = updated as any;
   res.json({ success: true, data: safeDoctor });
 });
 
-apiRouter.delete('/doctors/:doctorId', authenticateToken, requireAdmin, (req: Request, res: Response) => {
+apiRouter.delete('/doctors/:doctorId', authenticateToken, requireAdmin, async (req: Request, res: Response) => {
   const deleted = clinicalStore.deleteDoctor(req.params.doctorId);
   if (!deleted) {
     return res.status(404).json({ success: false, error: { message: 'Doctor not found.' } });
   }
+  await clinicalStore.removeDoctor(req.params.doctorId);
   res.json({ success: true, message: 'Doctor access revoked successfully.' });
 });
 
@@ -696,7 +771,7 @@ apiRouter.get('/patients', authenticateToken, requireDoctor, async (req: Request
   res.json({ success: true, data: patients });
 });
 
-apiRouter.post('/patients', async (req: Request, res: Response) => {
+apiRouter.post('/patients', optionalAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const idempotencyKey = (req.headers['idempotency-key'] as string) || req.body?.idempotencyKey;
     if (idempotencyKey) {
@@ -721,23 +796,35 @@ apiRouter.post('/patients', async (req: Request, res: Response) => {
       address: data.address,
     });
 
+    await clinicalStore.persistPatient(patient);
+
     if (idempotencyKey) {
       clinicalStore.setIdempotentResult(idempotencyKey, patient);
+      await clinicalStore.persistIdempotency(idempotencyKey, patient);
     }
 
     // Enqueue for cloud sync in hybrid deployment
     hybridSyncService.enqueue('UPSERT_PATIENT', 'Patient', patient.id, patient);
 
-    // Save asynchronously to PostgreSQL if configured
-    dbClient.savePatient(patient);
+    let patientToken: string | undefined;
+    if (!req.user || req.user.role === 'PATIENT') {
+      patientToken = authService.generateToken({
+        userId: patient.id,
+        email: '',
+        name: patient.name,
+        role: 'PATIENT',
+        patientId: patient.id,
+      });
+      setAuthCookie(res, req, patientToken);
+    }
 
-    res.json({ success: true, data: patient });
+    res.json({ success: true, data: patient, ...(patientToken ? { token: patientToken } : {}) });
   } catch (err: any) {
     res.status(400).json({ success: false, error: { message: err.message } });
   }
 });
 
-apiRouter.get('/patients/:patientId', async (req: Request, res: Response) => {
+apiRouter.get('/patients/:patientId', authenticateToken, requirePatientAccess('patientId'), async (req: Request, res: Response) => {
   const patient = await patientService.getPatientById(req.params.patientId);
   if (!patient) {
     return res.status(404).json({ success: false, error: { message: 'Patient not found.' } });
@@ -748,20 +835,43 @@ apiRouter.get('/patients/:patientId', async (req: Request, res: Response) => {
 // ==========================================
 // 3. Encounters & Consent Management
 // ==========================================
-apiRouter.post('/encounters', (req: Request, res: Response) => {
+apiRouter.post('/encounters', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   const { patientId, mode, language } = req.body;
   const idempotencyKey = (req.headers['idempotency-key'] as string) || req.body?.idempotencyKey;
   if (!patientId) {
     return res.status(400).json({ success: false, error: { message: 'patientId is required.' } });
   }
 
-  const encounter = clinicalStore.createEncounter({ patientId, mode, language, idempotencyKey });
-  // Enqueue for cloud sync
-  hybridSyncService.enqueue('UPSERT_ENCOUNTER', 'Encounter', encounter.id, encounter);
-  // Persist asynchronously to PostgreSQL if configured
-  dbClient.saveEncounter(encounter);
+  if (req.user?.role === 'PATIENT' && req.user.patientId !== patientId) {
+    return res.status(403).json({ success: false, error: { message: 'Access denied for this patient record.' } });
+  }
 
-  res.json({ success: true, data: encounter });
+  const patient = clinicalStore.getPatient(patientId);
+  if (!patient) {
+    return res.status(404).json({ success: false, error: { message: 'Patient record not found.' } });
+  }
+
+  const encounter = clinicalStore.createEncounter({ patientId, mode, language, idempotencyKey });
+  await clinicalStore.persistEncounter(encounter);
+  if (idempotencyKey) {
+    await clinicalStore.persistIdempotency(idempotencyKey, encounter);
+  }
+  hybridSyncService.enqueue('UPSERT_ENCOUNTER', 'Encounter', encounter.id, encounter);
+
+  let patientToken: string | undefined;
+  if (req.user?.role === 'PATIENT') {
+    patientToken = authService.generateToken({
+      userId: encounter.patientId,
+      email: '',
+      name: patient.name || 'Kiosk Patient',
+      role: 'PATIENT',
+      patientId: encounter.patientId,
+      encounterId: encounter.id,
+    });
+    setAuthCookie(res, req, patientToken);
+  }
+
+  res.json({ success: true, data: encounter, ...(patientToken ? { token: patientToken } : {}) });
 });
 
 apiRouter.get('/encounters', authenticateToken, requireDoctor, (req: Request, res: Response) => {
@@ -769,7 +879,7 @@ apiRouter.get('/encounters', authenticateToken, requireDoctor, (req: Request, re
   res.json({ success: true, data: encounters });
 });
 
-apiRouter.get('/encounters/:id', (req: Request, res: Response) => {
+apiRouter.get('/encounters/:id', authenticateToken, requireEncounterAccess('id'), async (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -778,12 +888,13 @@ apiRouter.get('/encounters/:id', (req: Request, res: Response) => {
   const validationState = runValidationPipeline(encounter);
   encounter.validation = validationState;
   clinicalStore.updateEncounter(encounter.id, { validation: validationState });
+  await clinicalStore.persistEncounter(encounter);
 
   const patient = clinicalStore.getPatient(encounter.patientId);
   res.json({ success: true, data: { encounter, patient } });
 });
 
-apiRouter.patch('/encounters/:id', (req: Request, res: Response) => {
+apiRouter.patch('/encounters/:id', authenticateToken, requireEncounterAccess('id'), async (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -792,7 +903,7 @@ apiRouter.patch('/encounters/:id', (req: Request, res: Response) => {
   const updated = clinicalStore.updateEncounter(encounter.id, req.body);
   if (updated) {
     hybridSyncService.enqueue('UPSERT_ENCOUNTER', 'Encounter', updated.id, updated);
-    dbClient.saveEncounter(updated);
+    await clinicalStore.persistEncounter(updated);
   }
 
   res.json({ success: true, data: updated });
@@ -801,7 +912,7 @@ apiRouter.patch('/encounters/:id', (req: Request, res: Response) => {
 // ==========================================
 // 3.1 Validation, Contradictions & Review Queue
 // ==========================================
-apiRouter.get('/encounters/:id/validation', (req: Request, res: Response) => {
+apiRouter.get('/encounters/:id/validation', authenticateToken, requireEncounterAccess('id'), async (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -809,10 +920,11 @@ apiRouter.get('/encounters/:id/validation', (req: Request, res: Response) => {
   const validationState = runValidationPipeline(encounter);
   encounter.validation = validationState;
   clinicalStore.updateEncounter(encounter.id, { validation: validationState });
+  await clinicalStore.persistEncounter(encounter);
   res.json({ success: true, data: validationState });
 });
 
-apiRouter.get('/encounters/:id/review-items', (req: Request, res: Response) => {
+apiRouter.get('/encounters/:id/review-items', authenticateToken, requireEncounterAccess('id'), (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -821,7 +933,7 @@ apiRouter.get('/encounters/:id/review-items', (req: Request, res: Response) => {
   res.json({ success: true, data: validationState.reviewQueue });
 });
 
-apiRouter.post('/encounters/:id/facts/:factId/patient-confirm', (req: Request, res: Response) => {
+apiRouter.post('/encounters/:id/facts/:factId/patient-confirm', authenticateToken, requireEncounterAccess('id'), async (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -835,19 +947,21 @@ apiRouter.post('/encounters/:id/facts/:factId/patient-confirm', (req: Request, r
       fact.verificationStatus = confirmed ? 'PATIENT_CONFIRMED' : 'NEEDS_REVIEW';
       fact.reviewRequired = !confirmed;
       clinicalStore.logAudit(encounter.patientId, 'PATIENT', confirmed ? 'FACT_CONFIRMED' : 'FACT_DISPUTED', 'ClinicalFact', factId);
+      await clinicalStore.persistEncounter(encounter);
     }
   }
 
   res.json({ success: true, data: encounter.validation });
 });
 
-apiRouter.post('/encounters/:id/review-items/:reviewId/resolve', (req: Request, res: Response) => {
+apiRouter.post('/encounters/:id/review-items/:reviewId/resolve', authenticateToken, requireDoctor, async (req: AuthenticatedRequest, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
   }
   const { reviewId } = req.params;
-  const { doctorId = 'DOC_DR_VERMA', resolutionNote = 'Verified by attending physician.' } = req.body;
+  const { resolutionNote = 'Verified by attending physician.' } = req.body;
+  const doctorId = req.user?.userId || req.body?.doctorId || 'DOC_UNKNOWN';
 
   if (encounter.validation) {
     const reviewItem = encounter.validation.reviewQueue.find((r) => r.id === reviewId);
@@ -875,12 +989,13 @@ apiRouter.post('/encounters/:id/review-items/:reviewId/resolve', (req: Request, 
     }
 
     clinicalStore.logAudit(doctorId, 'DOCTOR', 'REVIEW_ITEM_RESOLVED', 'ReviewItem', reviewId, { resolutionNote });
+    await clinicalStore.persistEncounter(encounter);
   }
 
   res.json({ success: true, data: encounter.validation });
 });
 
-apiRouter.post('/encounters/:id/consent', async (req: Request, res: Response) => {
+apiRouter.post('/encounters/:id/consent', authenticateToken, requireEncounterAccess('id'), async (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -897,13 +1012,14 @@ apiRouter.post('/encounters/:id/consent', async (req: Request, res: Response) =>
   };
 
   clinicalStore.updateEncounter(encounter.id, { consent: encounter.consent });
+  await clinicalStore.persistEncounter(encounter);
   clinicalStore.logAudit(encounter.patientId, 'PATIENT', status === 'REVOKED' ? 'CONSENT_REVOKED' : 'CONSENT_GRANTED', 'ConsentRecord', encounter.id);
   await sqlitePrototypeStore.upsertEncounter(encounter);
 
   res.json({ success: true, data: encounter.consent });
 });
 
-apiRouter.post('/encounters/:id/consent/voice', async (req: Request, res: Response) => {
+apiRouter.post('/encounters/:id/consent/voice', authenticateToken, requireEncounterAccess('id'), async (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -947,6 +1063,7 @@ apiRouter.post('/encounters/:id/consent/voice', async (req: Request, res: Respon
   };
 
   clinicalStore.updateEncounter(encounter.id, { consent: encounter.consent });
+  await clinicalStore.persistEncounter(encounter);
   clinicalStore.logAudit(
     encounter.patientId,
     'PATIENT',
@@ -985,7 +1102,7 @@ apiRouter.post('/encounters/:id/consent/voice', async (req: Request, res: Respon
 // ==========================================
 // 4. Conversational Clinical History Engine
 // ==========================================
-apiRouter.post('/encounters/:id/history/start', (req: Request, res: Response) => {
+apiRouter.post('/encounters/:id/history/start', authenticateToken, requireEncounterAccess('id'), async (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -1006,6 +1123,7 @@ apiRouter.post('/encounters/:id/history/start', (req: Request, res: Response) =>
 
   const firstQuestion = getNextQuestion(encounter.history, encounter.mode, []);
   clinicalStore.updateEncounter(encounter.id, { history: encounter.history, mode: encounter.mode });
+  await clinicalStore.persistEncounter(encounter);
   clinicalStore.logAudit(encounter.patientId, 'PATIENT', 'HISTORY_STARTED', 'ClinicalHistoryState', encounter.id);
 
   res.json({
@@ -1018,7 +1136,7 @@ apiRouter.post('/encounters/:id/history/start', (req: Request, res: Response) =>
   });
 });
 
-apiRouter.post('/encounters/:id/history/answer', async (req: Request, res: Response) => {
+apiRouter.post('/encounters/:id/history/answer', authenticateToken, requireEncounterAccess('id'), async (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -1055,6 +1173,7 @@ apiRouter.post('/encounters/:id/history/answer', async (req: Request, res: Respo
       history: encounter.history,
       alerts: encounter.alerts,
     });
+    await clinicalStore.persistEncounter(encounter);
 
     res.json({
       success: true,
@@ -1072,7 +1191,7 @@ apiRouter.post('/encounters/:id/history/answer', async (req: Request, res: Respo
   }
 });
 
-apiRouter.post('/encounters/:id/history/turn', async (req: Request, res: Response) => {
+apiRouter.post('/encounters/:id/history/turn', authenticateToken, requireEncounterAccess('id'), async (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -1113,6 +1232,7 @@ apiRouter.post('/encounters/:id/history/turn', async (req: Request, res: Respons
       history: encounter.history,
       alerts: encounter.alerts,
     });
+    await clinicalStore.persistEncounter(encounter);
 
     res.json({
       success: true,
@@ -1124,7 +1244,7 @@ apiRouter.post('/encounters/:id/history/turn', async (req: Request, res: Respons
   }
 });
 
-apiRouter.post('/clinical/turn', async (req: Request, res: Response) => {
+apiRouter.post('/clinical/turn', authenticateToken, async (req: Request, res: Response) => {
   const { patientInput = '', conversationHistory = [], accumulatedState = {}, language = 'en' } = req.body;
   try {
     const result = await processClinicalTurn({
@@ -1140,7 +1260,7 @@ apiRouter.post('/clinical/turn', async (req: Request, res: Response) => {
   }
 });
 
-apiRouter.get('/encounters/:id/history', (req: Request, res: Response) => {
+apiRouter.get('/encounters/:id/history', authenticateToken, requireEncounterAccess('id'), (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -1160,7 +1280,7 @@ apiRouter.get('/encounters/:id/history', (req: Request, res: Response) => {
 // ==========================================
 // 5. Document Upload, OCR & Extraction
 // ==========================================
-apiRouter.post('/encounters/:id/documents', async (req: Request, res: Response) => {
+apiRouter.post('/encounters/:id/documents', authenticateToken, requireEncounterAccess('id'), async (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -1202,10 +1322,12 @@ apiRouter.post('/encounters/:id/documents', async (req: Request, res: Response) 
       documents: encounter.documents,
       timeline: encounter.timeline,
     });
+    await clinicalStore.persistEncounter(encounter);
 
     clinicalStore.logAudit(encounter.patientId, 'SYSTEM', 'DOCUMENT_PROCESSED', 'DocumentRecord', docId, {
       medicationsExtracted: updatedDoc.extractedEntities?.medications.length || 0,
       investigationsExtracted: updatedDoc.extractedEntities?.investigations.length || 0,
+      status: updatedDoc.processingStatus,
     });
 
     res.json({
@@ -1220,6 +1342,7 @@ apiRouter.post('/encounters/:id/documents', async (req: Request, res: Response) 
     initialDoc.processingStatus = 'FAILED';
     encounter.documents.push(initialDoc);
     clinicalStore.updateEncounter(encounter.id, { documents: encounter.documents });
+    await clinicalStore.persistEncounter(encounter).catch(() => {});
     res.status(500).json({ success: false, error: { message: 'OCR processing failed.' } });
   }
 });
@@ -1227,7 +1350,7 @@ apiRouter.post('/encounters/:id/documents', async (req: Request, res: Response) 
 // ==========================================
 // 6. Summary Generation & Doctor Verification
 // ==========================================
-apiRouter.post('/encounters/:id/summary/generate', async (req: Request, res: Response) => {
+apiRouter.post('/encounters/:id/summary/generate', authenticateToken, requireEncounterAccess('id'), async (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -1248,6 +1371,7 @@ apiRouter.post('/encounters/:id/summary/generate', async (req: Request, res: Res
       summary: encounter.summary,
       status: encounter.status,
     });
+    await clinicalStore.persistEncounter(encounter);
     await sqlitePrototypeStore.upsertEncounter(encounter);
 
     clinicalStore.logAudit(encounter.patientId, 'SYSTEM', 'AI_SUMMARY_GENERATED', 'AIClinicalSummary', summary.id);
@@ -1261,13 +1385,14 @@ apiRouter.post('/encounters/:id/summary/generate', async (req: Request, res: Res
   }
 });
 
-apiRouter.patch('/encounters/:id/summary/edit', (req: Request, res: Response) => {
+apiRouter.patch('/encounters/:id/summary/edit', authenticateToken, requireDoctor, async (req: AuthenticatedRequest, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter || !encounter.summary) {
     return res.status(404).json({ success: false, error: { message: 'Encounter or summary not found.' } });
   }
 
-  const { updatedSections, doctorNotes, doctorId = 'DOC_DR_VERMA' } = req.body;
+  const { updatedSections, doctorNotes } = req.body;
+  const doctorId = req.user?.userId || req.body?.doctorId || 'DOC_UNKNOWN';
 
   encounter.summary.sections = {
     ...encounter.summary.sections,
@@ -1278,18 +1403,20 @@ apiRouter.patch('/encounters/:id/summary/edit', (req: Request, res: Response) =>
   }
 
   clinicalStore.updateEncounter(encounter.id, { summary: encounter.summary });
+  await clinicalStore.persistEncounter(encounter);
   clinicalStore.logAudit(doctorId, 'DOCTOR', 'SUMMARY_EDITED', 'AIClinicalSummary', encounter.summary.id);
 
   res.json({ success: true, data: encounter.summary });
 });
 
-apiRouter.post('/encounters/:id/summary/confirm', async (req: Request, res: Response) => {
+apiRouter.post('/encounters/:id/summary/confirm', authenticateToken, requireDoctor, async (req: AuthenticatedRequest, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter || !encounter.summary) {
     return res.status(404).json({ success: false, error: { message: 'Encounter or summary not found.' } });
   }
 
-  const { doctorId = 'DOC_DR_VERMA', doctorNotes } = req.body;
+  const { doctorNotes } = req.body;
+  const doctorId = req.user?.userId || req.body?.doctorId || 'DOC_UNKNOWN';
   const patient = clinicalStore.getPatient(encounter.patientId);
 
   encounter.summary.status = 'VERIFIED';
@@ -1323,6 +1450,7 @@ apiRouter.post('/encounters/:id/summary/confirm', async (req: Request, res: Resp
     hisSyncStatus: encounter.hisSyncStatus,
     abdmBundleId: encounter.abdmBundleId,
   });
+  await clinicalStore.persistEncounter(encounter);
 
   clinicalStore.logAudit(doctorId, 'DOCTOR', 'SUMMARY_CONFIRMED', 'AIClinicalSummary', encounter.summary.id, {
     verifiedBy: doctorId,
@@ -1340,13 +1468,14 @@ apiRouter.post('/encounters/:id/summary/confirm', async (req: Request, res: Resp
   });
 });
 
-apiRouter.post('/encounters/:id/summary/reject', (req: Request, res: Response) => {
+apiRouter.post('/encounters/:id/summary/reject', authenticateToken, requireDoctor, async (req: AuthenticatedRequest, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter || !encounter.summary) {
     return res.status(404).json({ success: false, error: { message: 'Encounter or summary not found.' } });
   }
 
-  const { doctorId = 'DOC_DR_VERMA', reason } = req.body;
+  const { reason } = req.body;
+  const doctorId = req.user?.userId || req.body?.doctorId || 'DOC_UNKNOWN';
   encounter.summary.status = 'REJECTED';
   encounter.summary.verifiedBy = doctorId;
   encounter.summary.verifiedAt = new Date().toISOString();
@@ -1357,6 +1486,7 @@ apiRouter.post('/encounters/:id/summary/reject', (req: Request, res: Response) =
     summary: encounter.summary,
     status: encounter.status,
   });
+  await clinicalStore.persistEncounter(encounter);
 
   clinicalStore.logAudit(doctorId, 'DOCTOR', 'SUMMARY_REJECTED', 'AIClinicalSummary', encounter.summary.id, { reason });
 
@@ -1426,7 +1556,7 @@ apiRouter.get('/doctor/encounters', authenticateToken, requireDoctor, (req: Requ
 });
 
 // Casualty / Emergency Escalation & Staff Notification Endpoints
-const handleEscalateCasualty = (req: Request, res: Response) => {
+const handleEscalateCasualty = async (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -1465,6 +1595,7 @@ const handleEscalateCasualty = (req: Request, res: Response) => {
     emergencyDetails: encounter.emergencyDetails,
     alerts: encounter.alerts,
   });
+  await clinicalStore.persistEncounter(encounter);
 
   clinicalStore.logAudit(encounter.patientId, 'PATIENT', 'CASUALTY_ESCALATED', 'ClinicalEncounter', encounter.id, {
     reason,
@@ -1474,10 +1605,10 @@ const handleEscalateCasualty = (req: Request, res: Response) => {
   res.json({ success: true, data: encounter });
 };
 
-apiRouter.post('/encounters/:id/emergency/escalate', handleEscalateCasualty);
-apiRouter.post('/encounters/:id/casualty/escalate', handleEscalateCasualty);
+apiRouter.post('/encounters/:id/emergency/escalate', authenticateToken, requireEncounterAccess('id'), handleEscalateCasualty);
+apiRouter.post('/encounters/:id/casualty/escalate', authenticateToken, requireEncounterAccess('id'), handleEscalateCasualty);
 
-const handleNotifyCasualtyStaff = (req: Request, res: Response) => {
+const handleNotifyCasualtyStaff = async (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -1497,6 +1628,7 @@ const handleNotifyCasualtyStaff = (req: Request, res: Response) => {
   clinicalStore.updateEncounter(encounter.id, {
     emergencyDetails: encounter.emergencyDetails,
   });
+  await clinicalStore.persistEncounter(encounter);
 
   clinicalStore.logAudit('KIOSK_SYSTEM', 'SYSTEM', 'CASUALTY_STAFF_NOTIFIED', 'ClinicalEncounter', encounter.id, {
     notifiedAt: encounter.emergencyDetails.staffNotifiedAt,
@@ -1510,8 +1642,8 @@ const handleNotifyCasualtyStaff = (req: Request, res: Response) => {
   });
 };
 
-apiRouter.post('/encounters/:id/emergency/notify-staff', handleNotifyCasualtyStaff);
-apiRouter.post('/encounters/:id/casualty/notify-staff', handleNotifyCasualtyStaff);
+apiRouter.post('/encounters/:id/emergency/notify-staff', authenticateToken, requireEncounterAccess('id'), handleNotifyCasualtyStaff);
+apiRouter.post('/encounters/:id/casualty/notify-staff', authenticateToken, requireEncounterAccess('id'), handleNotifyCasualtyStaff);
 
 apiRouter.get('/doctor/encounters/:id', authenticateToken, requireDoctor, (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
@@ -1526,7 +1658,7 @@ apiRouter.get('/doctor/encounters/:id', authenticateToken, requireDoctor, (req: 
 // Phase 5 — Clinical Brief & Doctor Action Endpoints
 // ==========================================
 
-apiRouter.get('/encounters/:id/clinical-brief', (req: Request, res: Response) => {
+apiRouter.get('/encounters/:id/clinical-brief', authenticateToken, requireDoctor, async (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -1535,6 +1667,7 @@ apiRouter.get('/encounters/:id/clinical-brief', (req: Request, res: Response) =>
   const brief = generateClinicalBrief(encounter);
   encounter.brief = brief;
   clinicalStore.updateEncounter(encounter.id, { brief });
+  await clinicalStore.persistEncounter(encounter);
 
   res.json({ success: true, data: brief });
 });
@@ -1544,7 +1677,7 @@ apiRouter.get('/encounters/:id/audit-trail', authenticateToken, requireDoctor, (
   res.json({ success: true, data: auditEvents });
 });
 
-apiRouter.post('/encounters/:id/facts/:factId/doctor-confirm', (req: Request, res: Response) => {
+apiRouter.post('/encounters/:id/facts/:factId/doctor-confirm', authenticateToken, requireDoctor, async (req: AuthenticatedRequest, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -1570,16 +1703,18 @@ apiRouter.post('/encounters/:id/facts/:factId/doctor-confirm', (req: Request, re
     previousValue: prevStatus,
     newValue: 'DOCTOR_VERIFIED',
     performedByRole: 'DOCTOR',
+    performedById: req.user?.userId,
     notes: 'Fact verified by physician',
   });
 
   encounter.validation = runValidationPipeline(encounter);
   clinicalStore.updateEncounter(encounter.id, { validation: encounter.validation });
+  await clinicalStore.persistEncounter(encounter);
 
   res.json({ success: true, data: fact });
 });
 
-apiRouter.post('/encounters/:id/facts/:factId/doctor-edit', (req: Request, res: Response) => {
+apiRouter.post('/encounters/:id/facts/:factId/doctor-edit', authenticateToken, requireDoctor, async (req: AuthenticatedRequest, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -1611,16 +1746,18 @@ apiRouter.post('/encounters/:id/facts/:factId/doctor-edit', (req: Request, res: 
     previousValue: prevVal,
     newValue: editedValue,
     performedByRole: 'DOCTOR',
+    performedById: req.user?.userId,
     notes: 'Fact corrected by physician',
   });
 
   encounter.validation = runValidationPipeline(encounter);
   clinicalStore.updateEncounter(encounter.id, { validation: encounter.validation });
+  await clinicalStore.persistEncounter(encounter);
 
   res.json({ success: true, data: fact });
 });
 
-apiRouter.post('/encounters/:id/facts/:factId/doctor-reject', (req: Request, res: Response) => {
+apiRouter.post('/encounters/:id/facts/:factId/doctor-reject', authenticateToken, requireDoctor, async (req: AuthenticatedRequest, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -1647,16 +1784,18 @@ apiRouter.post('/encounters/:id/facts/:factId/doctor-reject', (req: Request, res
     previousValue: fact.value,
     newValue: 'REJECTED',
     performedByRole: 'DOCTOR',
+    performedById: req.user?.userId,
     notes: reason,
   });
 
   encounter.validation = runValidationPipeline(encounter);
   clinicalStore.updateEncounter(encounter.id, { validation: encounter.validation });
+  await clinicalStore.persistEncounter(encounter);
 
   res.json({ success: true, data: fact });
 });
 
-apiRouter.post('/encounters/:id/facts/:factId/flag', (req: Request, res: Response) => {
+apiRouter.post('/encounters/:id/facts/:factId/flag', authenticateToken, requireDoctor, async (req: AuthenticatedRequest, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -1681,9 +1820,11 @@ apiRouter.post('/encounters/:id/facts/:factId/flag', (req: Request, res: Respons
     previousValue: fact.reviewRequired,
     newValue: true,
     performedByRole: 'DOCTOR',
+    performedById: req.user?.userId,
     notes: 'Flagged for senior consultant review',
   });
 
+  await clinicalStore.persistEncounter(encounter);
   res.json({ success: true, data: fact });
 });
 
@@ -1701,7 +1842,7 @@ apiRouter.post('/abdm/verify-abha', async (req: Request, res: Response) => {
   res.json({ success: true, data: result });
 });
 
-apiRouter.get('/abdm/export-fhir/:encounterId', (req: Request, res: Response) => {
+apiRouter.get('/abdm/export-fhir/:encounterId', authenticateToken, requireEncounterAccess('encounterId'), (req: AuthenticatedRequest, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.encounterId);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -1712,11 +1853,11 @@ apiRouter.get('/abdm/export-fhir/:encounterId', (req: Request, res: Response) =>
   }
 
   const fhirBundle = mapEncounterToFHIR(encounter, patient);
-  clinicalStore.logAudit('DOC_DR_VERMA', 'SYSTEM', 'FHIR_BUNDLE_EXPORTED', 'FHIRBundle', fhirBundle.id);
+  clinicalStore.logAudit(req.user?.userId || 'SYSTEM', 'SYSTEM', 'FHIR_BUNDLE_EXPORTED', 'FHIRBundle', fhirBundle.id);
   res.json({ success: true, data: fhirBundle });
 });
 
-apiRouter.post('/his/sync/:encounterId', async (req: Request, res: Response) => {
+apiRouter.post('/his/sync/:encounterId', authenticateToken, requireDoctor, async (req: AuthenticatedRequest, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.encounterId);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -1729,7 +1870,8 @@ apiRouter.post('/his/sync/:encounterId', async (req: Request, res: Response) => 
   const result = await hospitalIntegrationService.syncVerifiedRecord(encounter, patient);
   encounter.hisSyncStatus = 'SYNCED';
   clinicalStore.updateEncounter(encounter.id, { hisSyncStatus: 'SYNCED' });
-  clinicalStore.logAudit('SYSTEM', 'SYSTEM', 'HIS_RECORD_SYNCED', 'HISEndpoint', encounter.id, result);
+  await clinicalStore.persistEncounter(encounter);
+  clinicalStore.logAudit(req.user?.userId || 'DOCTOR', 'DOCTOR', 'HIS_RECORD_SYNCED', 'HISEndpoint', encounter.id, result);
 
   res.json({ success: true, data: result });
 });
@@ -1763,20 +1905,39 @@ apiRouter.get('/patients/:id/history', authenticateToken, requireDoctor, async (
 });
 
 // Encounter Lifecycle
-apiRouter.post('/patients/:patientId/encounters', async (req: Request, res: Response) => {
+apiRouter.post('/patients/:patientId/encounters', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   try {
+    if (req.user?.role === 'PATIENT' && req.user.patientId !== req.params.patientId) {
+      return res.status(403).json({ success: false, error: { message: 'Access denied for this patient.' } });
+    }
+    const patient = clinicalStore.getPatient(req.params.patientId);
+    if (!patient) {
+      return res.status(404).json({ success: false, error: { message: 'Patient record not found.' } });
+    }
     const encounter = await encounterService.createEncounter({
       patientId: req.params.patientId,
       mode: req.body.mode,
       language: req.body.language,
     });
-    res.json({ success: true, data: encounter });
+    let patientToken: string | undefined;
+    if (req.user?.role === 'PATIENT') {
+      patientToken = authService.generateToken({
+        userId: encounter.patientId,
+        email: '',
+        name: patient.name || 'Kiosk Patient',
+        role: 'PATIENT',
+        patientId: encounter.patientId,
+        encounterId: encounter.id,
+      });
+      setAuthCookie(res, req, patientToken);
+    }
+    res.json({ success: true, data: encounter, ...(patientToken ? { token: patientToken } : {}) });
   } catch (err: any) {
     res.status(400).json({ success: false, error: { message: err.message } });
   }
 });
 
-apiRouter.post('/encounters/:id/complete', async (req: Request, res: Response) => {
+apiRouter.post('/encounters/:id/complete', authenticateToken, requireDoctor, async (req: Request, res: Response) => {
   const completed = await encounterService.completeEncounter(req.params.id);
   if (!completed) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found' } });
@@ -1784,14 +1945,14 @@ apiRouter.post('/encounters/:id/complete', async (req: Request, res: Response) =
   res.json({ success: true, data: completed });
 });
 
-apiRouter.get('/encounters/:id/print', async (req: Request, res: Response) => {
+apiRouter.get('/encounters/:id/print', authenticateToken, requireEncounterAccess('id'), async (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
-    return res.status(404).send('Encounter not found');
+    return res.status(404).json({ success: false, error: { message: 'Encounter not found' } });
   }
   const patient = clinicalStore.getPatient(encounter.patientId);
   if (!patient) {
-    return res.status(404).send('Patient not found');
+    return res.status(404).json({ success: false, error: { message: 'Patient not found' } });
   }
 
   const html = await clinicalRecordPrintService.generatePrintableHtml(encounter, patient);
@@ -1812,13 +1973,17 @@ apiRouter.get('/dashboard/overview', authenticateToken, requireAdmin, async (req
 // ==========================================
 // 11. Phase 7 Adaptive AI Clinical Interview Endpoints
 // ==========================================
-apiRouter.post('/encounters/:id/interview/start', async (req: Request, res: Response) => {
+apiRouter.post('/encounters/:id/interview/start', authenticateToken, requireEncounterAccess('id'), async (req: Request, res: Response) => {
   const language = (req.body?.language as string) || 'en';
   const result = await adaptiveInterviewService.startInterview(req.params.id, language);
+  const enc = clinicalStore.getEncounter(req.params.id);
+  if (enc) {
+    await clinicalStore.persistEncounter(enc);
+  }
   res.json({ success: true, data: result });
 });
 
-apiRouter.post('/encounters/:id/interview/respond', async (req: Request, res: Response) => {
+apiRouter.post('/encounters/:id/interview/respond', authenticateToken, requireEncounterAccess('id'), async (req: Request, res: Response) => {
   const { answer, language = 'en', askedQuestionIds = [], operatingMode } = req.body;
   if (!answer || typeof answer !== 'string') {
     return res.status(400).json({ success: false, error: { message: 'Patient answer is required.' } });
@@ -1839,13 +2004,14 @@ apiRouter.post('/encounters/:id/interview/respond', async (req: Request, res: Re
     if (!(enc as any).chiefComplaintOriginal && (enc as any).structuredHistory?.chiefComplaintOriginal) {
       (enc as any).chiefComplaintOriginal = (enc as any).structuredHistory.chiefComplaintOriginal;
     }
+    await clinicalStore.persistEncounter(enc);
     await sqlitePrototypeStore.upsertEncounter(enc);
   }
 
   res.json({ success: true, data: result });
 });
 
-apiRouter.get('/encounters/:id/interview', async (req: Request, res: Response) => {
+apiRouter.get('/encounters/:id/interview', authenticateToken, requireEncounterAccess('id'), async (req: Request, res: Response) => {
   const state = await adaptiveInterviewService.getOrCreateState(req.params.id);
   const lastAssistantMsg = [...state.conversationHistory].reverse().find((m) => m.role === 'ASSISTANT');
   const questionStr = lastAssistantMsg?.content || '';
@@ -1889,10 +2055,11 @@ apiRouter.get('/encounters/:id/interview', async (req: Request, res: Response) =
   });
 });
 
-apiRouter.post('/encounters/:id/interview/complete', async (req: Request, res: Response) => {
+apiRouter.post('/encounters/:id/interview/complete', authenticateToken, requireEncounterAccess('id'), async (req: Request, res: Response) => {
   const completedState = await adaptiveInterviewService.completeInterview(req.params.id);
   const enc = clinicalStore.getEncounter(req.params.id);
   if (enc) {
+    await clinicalStore.persistEncounter(enc);
     await sqlitePrototypeStore.upsertEncounter(enc);
   }
   const finishMsg = 'Clinical interview completed and structured.';
@@ -1932,7 +2099,7 @@ apiRouter.post('/encounters/:id/interview/complete', async (req: Request, res: R
 // ==========================================
 // 12. Medical Interrogation Engine Endpoints (Ported from ZIP)
 // ==========================================
-apiRouter.post('/medical/next-question', async (req: Request, res: Response) => {
+apiRouter.post('/medical/next-question', authenticateToken, async (req: Request, res: Response) => {
   try {
     const {
       history = [],
@@ -1962,7 +2129,7 @@ apiRouter.post('/medical/next-question', async (req: Request, res: Response) => 
   }
 });
 
-apiRouter.post('/medical/summary', async (req: Request, res: Response) => {
+apiRouter.post('/medical/summary', authenticateToken, async (req: Request, res: Response) => {
   try {
     const { history = [], structuredHistory = {}, language = 'en', priorOcrContext = '' } = req.body;
     const summary = await generateMedicalSummary({ history, structuredHistory, language, priorOcrContext });
@@ -2050,7 +2217,7 @@ apiRouter.post('/bharat/translate', async (req: Request, res: Response) => {
   }
 });
 
-apiRouter.post('/encounters/:id/interview/confirm', async (req: Request, res: Response) => {
+apiRouter.post('/encounters/:id/interview/confirm', authenticateToken, requireEncounterAccess('id'), async (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });
@@ -2152,6 +2319,7 @@ apiRouter.post('/encounters/:id/interview/confirm', async (req: Request, res: Re
       history: encounter.history,
       ...({ structuredHistory: updatedStructured } as any),
     });
+    await clinicalStore.persistEncounter(encounter);
     clinicalStore.logAudit(encounter.patientId, 'PATIENT', 'PATIENT_HISTORY_CORRECTED', 'ClinicalEncounter', encounter.id, {
       field,
       value,
@@ -2197,6 +2365,7 @@ apiRouter.post('/encounters/:id/interview/confirm', async (req: Request, res: Re
     history: encounter.history,
     ...({ structuredHistory: updatedStructured } as any),
   });
+  await clinicalStore.persistEncounter(encounter);
   clinicalStore.logAudit(encounter.patientId, 'PATIENT', 'PATIENT_HISTORY_CONFIRMED', 'ClinicalEncounter', encounter.id);
   await sqlitePrototypeStore.upsertEncounter(encounter);
 
@@ -2213,7 +2382,7 @@ apiRouter.post('/encounters/:id/interview/confirm', async (req: Request, res: Re
   });
 });
 
-apiRouter.get('/encounters/:id/export-json', async (req: Request, res: Response) => {
+apiRouter.get('/encounters/:id/export-json', authenticateToken, requireEncounterAccess('id'), async (req: Request, res: Response) => {
   const encounter = clinicalStore.getEncounter(req.params.id);
   if (!encounter) {
     return res.status(404).json({ success: false, error: { message: 'Encounter not found.' } });

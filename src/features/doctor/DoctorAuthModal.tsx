@@ -32,7 +32,6 @@ export const PRESET_DOCTORS: DoctorUser[] = [
     role: 'CHIEF_CONSULTANT',
     avatarInitials: 'AV',
     status: 'ON_DUTY',
-    pin: '1234',
   },
   {
     id: 'DOC_DR_KULKARNI',
@@ -101,22 +100,7 @@ export const DoctorAuthModal: React.FC<DoctorAuthModalProps> = ({
     setError('');
 
     if (customMode) {
-      if (!customName.trim()) {
-        setError('Please enter physician name');
-        return;
-      }
-      const customDoctor: DoctorUser = {
-        id: `DOC_${Date.now()}`,
-        name: customName.startsWith('Dr.') ? customName : `Dr. ${customName}`,
-        regNo: customReg || `MCI-${Math.floor(100000 + Math.random() * 900000)}`,
-        hprId: `91-${Math.floor(1000 + Math.random() * 9000)}-${Math.floor(1000 + Math.random() * 9000)}-${Math.floor(1000 + Math.random() * 9000)}`,
-        department: customDept,
-        chamber: customChamber,
-        role: 'PHYSICIAN',
-        avatarInitials: customName.slice(0, 2).toUpperCase(),
-        status: 'ON_DUTY',
-      };
-      onSuccess(customDoctor);
+      setError('Unregistered physicians must be onboarded by Hospital Admin before logging in.');
       return;
     }
 
@@ -310,22 +294,15 @@ export const DoctorAuthModal: React.FC<DoctorAuthModalProps> = ({
             <div className="relative">
               <input
                 type="password"
-                maxLength={8}
+                maxLength={12}
                 value={pin}
                 onChange={(e) => {
                   setPin(e.target.value);
                   setError('');
                 }}
-                placeholder="Enter 4-digit Clinical PIN"
+                placeholder="Enter Clinical PIN"
                 className="w-full px-4 py-3 bg-white border-2 border-slate-200 rounded-2xl text-base font-mono tracking-widest focus:border-teal-700 focus:ring-2 focus:ring-teal-700/20 focus:outline-hidden"
               />
-              <button
-                type="button"
-                onClick={() => setPin('1234')}
-                className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-teal-700 hover:text-teal-900 bg-teal-50 px-2 py-1 rounded-lg cursor-pointer"
-              >
-                Auto-Fill 1234
-              </button>
             </div>
             {error && (
               <div className="mt-2 flex items-center gap-1.5 text-xs font-semibold text-rose-600">

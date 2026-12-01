@@ -7,7 +7,7 @@ import { ConsentStep } from './ConsentStep';
 import { InterviewStep } from './InterviewStep';
 import { DocumentUploadStep } from './DocumentUploadStep';
 import { ReviewSubmitStep } from './ReviewSubmitStep';
-import { api } from '../../services/api';
+import { api, setPatientSessionToken } from '../../services/api';
 
 interface PatientKioskProps {
   onOpenDoctorAuth: () => void;
@@ -36,6 +36,7 @@ export const PatientKiosk: React.FC<PatientKioskProps> = ({ onOpenDoctorAuth, mo
 
   // Reset function to clear session and return to step 1 for the next citizen
   const handleStartNewIntake = () => {
+    setPatientSessionToken(null);
     setCurrentStep(1);
     setPatient(null);
     setEncounter(null);

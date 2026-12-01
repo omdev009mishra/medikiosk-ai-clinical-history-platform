@@ -28,38 +28,46 @@ export const IdentifyStep: React.FC<IdentifyStepProps> = ({ language, onPatientI
 
   const isHindi = language === 'hi';
 
-  // Demo Patients Pre-loader
-  const handleLoadDemoPatient = (type: 'A' | 'B') => {
-    if (type === 'A') {
-      const p: Patient = {
-        id: 'PAT_001',
-        abhaId: '91-8273-4412-9012',
-        abhaAddress: 'ramesh.kumar54@abdm',
-        name: 'Ramesh Kumar',
-        age: 54,
-        gender: 'MALE',
-        phone: '+91 98765 43210',
-        address: 'House No. 42, Sector 12, RK Puram, New Delhi',
-        registeredAt: new Date().toISOString(),
-      };
-      onPatientIdentified(p);
-      setSuccessMsg(isHindi ? 'मरीज लोड हुआ: रमेश कुमार (सीने में दर्द)' : 'Loaded Patient: Ramesh Kumar (Chest Pain)');
-      setTimeout(() => onNext(), 350);
-    } else {
-      const p: Patient = {
-        id: 'PAT_002',
-        abhaId: '91-1122-3344-5566',
-        abhaAddress: 'sunita.devi@abdm',
-        name: 'Sunita Devi',
-        age: 42,
-        gender: 'FEMALE',
-        phone: '+91 98112 33445',
-        address: 'A-21, Sarita Vihar, New Delhi',
-        registeredAt: new Date().toISOString(),
-      };
-      onPatientIdentified(p);
-      setSuccessMsg(isHindi ? 'मरीज लोड हुआ: सुनीता देवी (सिरदर्द)' : 'Loaded Patient: Sunita Devi (Headache)');
-      setTimeout(() => onNext(), 350);
+  // Demo Patients Pre-loader (creates an authenticated kiosk patient session via API)
+  const handleLoadDemoPatient = async (type: 'A' | 'B') => {
+    const demoInput =
+      type === 'A'
+        ? {
+            name: 'Ramesh Kumar',
+            age: 54,
+            gender: 'MALE' as const,
+            phone: '+91 98765 43210',
+            address: 'House No. 42, Sector 12, RK Puram, New Delhi',
+            abhaId: '91-8273-4412-9012',
+          }
+        : {
+            name: 'Sunita Devi',
+            age: 42,
+            gender: 'FEMALE' as const,
+            phone: '+91 98112 33445',
+            address: 'A-21, Sarita Vihar, New Delhi',
+            abhaId: '91-1122-3344-5566',
+          };
+
+    setVerifying(true);
+    setErrorMsg('');
+    try {
+      const res = await api.createPatient(demoInput);
+      if (res.success && res.data) {
+        onPatientIdentified(res.data);
+        setSuccessMsg(
+          type === 'A'
+            ? (isHindi ? 'मरीज लोड हुआ: रमेश कुमार (सीने में दर्द)' : 'Loaded Patient: Ramesh Kumar (Chest Pain)')
+            : (isHindi ? 'मरीज लोड हुआ: सुनीता देवी (सिरदर्द)' : 'Loaded Patient: Sunita Devi (Headache)')
+        );
+        setTimeout(() => onNext(), 350);
+      } else {
+        setErrorMsg(res.error || 'Failed to load demo patient session');
+      }
+    } catch (e: any) {
+      setErrorMsg(e.message || 'Failed to connect to registration service');
+    } finally {
+      setVerifying(false);
     }
   };
 

@@ -1,10 +1,25 @@
 import { ClinicalAuditEvent } from '../types/clinical';
+import { dbClient } from '../db/dbClient';
 
-// In-memory audit trail store
+// Active clinical audit trail store (hydrated from PostgreSQL when configured)
 const auditTrailStore: ClinicalAuditEvent[] = [];
 
+export async function initializeClinicalAuditTrail(): Promise<void> {
+  if (!dbClient.isConfigured()) return;
+  try {
+    const events = await dbClient.loadClinicalAuditEvents();
+    auditTrailStore.length = 0;
+    auditTrailStore.push(...events);
+  } catch (err: any) {
+    if (dbClient.isPostgresRequired()) {
+      throw err;
+    }
+    console.warn('[ClinicalAuditService] Failed to hydrate clinical audit events:', err?.message || err);
+  }
+}
+
 /**
- * Appends a new event to the Clinical Audit Trail.
+ * Appends a new event to the Clinical Audit Trail and persists to PostgreSQL when configured.
  */
 export function recordAuditEvent(event: Omit<ClinicalAuditEvent, 'id' | 'performedAt'>): ClinicalAuditEvent {
   const auditEvent: ClinicalAuditEvent = {
@@ -14,6 +29,11 @@ export function recordAuditEvent(event: Omit<ClinicalAuditEvent, 'id' | 'perform
   };
 
   auditTrailStore.push(auditEvent);
+  if (dbClient.isConfigured()) {
+    dbClient.saveClinicalAuditEvent(auditEvent).catch((err) => {
+      console.warn('[ClinicalAuditService] Failed to persist clinical audit event:', err?.message || err);
+    });
+  }
   return auditEvent;
 }
 

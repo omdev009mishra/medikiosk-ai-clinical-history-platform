@@ -257,16 +257,28 @@ Advice: Avoid direct screen glare, maintain regular sleep schedule, adequate hyd
 
           {/* Scanned Document Preview (If uploaded) */}
           {previewDoc && (
-            <div className="bg-white rounded-3xl border border-teal-200 p-5 shadow-xs space-y-3">
+            <div className={`bg-white rounded-3xl border p-5 shadow-xs space-y-3 ${
+              previewDoc.processingStatus === 'NEEDS_MANUAL_REVIEW' ? 'border-amber-300' : 'border-teal-200'
+            }`}>
               <div className="flex items-center justify-between">
                 <span className="flex items-center gap-2 text-xs font-bold text-teal-900">
                   <FileCheck className="w-4 h-4 text-teal-700" />
                   <span>{previewDoc.fileName}</span>
                 </span>
-                <span className="text-[10px] font-bold bg-teal-100 text-teal-800 px-2 py-0.5 rounded-full">
-                  Successfully Read
+                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                  previewDoc.processingStatus === 'NEEDS_MANUAL_REVIEW'
+                    ? 'bg-amber-100 text-amber-800'
+                    : 'bg-teal-100 text-teal-800'
+                }`}>
+                  {previewDoc.processingStatus === 'NEEDS_MANUAL_REVIEW'
+                    ? (isHindi ? 'मैन्युअल समीक्षा आवश्यक' : 'Needs Manual Review')
+                    : (isHindi ? 'सफलतापूर्वक पढ़ा गया' : 'Successfully Read')}
                 </span>
               </div>
+
+              {previewDoc.extractedEntities?.notes && (
+                <p className="text-xs text-slate-600">{previewDoc.extractedEntities.notes}</p>
+              )}
 
               {previewDoc.extractedEntities?.medications && previewDoc.extractedEntities.medications.length > 0 && (
                 <div className="pt-2 border-t border-slate-100 text-xs">

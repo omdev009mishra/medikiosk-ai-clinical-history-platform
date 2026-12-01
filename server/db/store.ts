@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import {
   Patient,
   ClinicalEncounter,
@@ -13,6 +14,13 @@ import {
 } from '../types/clinical';
 import { evaluateRedFlags } from '../rules/redFlags';
 import { patientIdentityService } from '../services/patientIdentityService';
+import { dbClient } from './dbClient';
+
+function hashStorePin(pwd: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.pbkdf2Sync(pwd, salt, 100000, 32, 'sha256').toString('hex');
+  return `pbkdf2:100000:${salt}:${hash}`;
+}
 
 const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), 'data');
 
@@ -63,16 +71,117 @@ class ClinicalStore {
   private doctorsFile = path.join(DATA_DIR, 'doctors.json');
   private auditLogsFile = path.join(DATA_DIR, 'audit_logs.json');
   private idempotencyFile = path.join(DATA_DIR, 'idempotency.json');
+  private persistenceInitialized = false;
+  private persistencePromise: Promise<void> | null = null;
 
   constructor() {
     this.initStore();
   }
 
   private initStore() {
+    // In mandatory PostgreSQL cloud mode, do not seed ephemeral disk files at import time;
+    // initializePersistence() hydrates directly from PostgreSQL before server starts listening.
+    if (dbClient.isPostgresRequired()) {
+      return;
+    }
     const loaded = this.loadFromDisk();
     if (!loaded) {
       this.seedInitialData();
       this.persistToDisk();
+    }
+  }
+
+  /**
+   * Hydrates the store from PostgreSQL when configured, or verifies local storage.
+   * Never silently falls back to ephemeral memory when PostgreSQL is required.
+   */
+  public async initializePersistence(): Promise<void> {
+    if (this.persistenceInitialized) return;
+    if (this.persistencePromise) return this.persistencePromise;
+
+    this.persistencePromise = (async () => {
+      if (dbClient.isConfigured()) {
+        await dbClient.ensureReady();
+
+        const [pgPatients, pgEncounters, pgDoctors, pgAuditLogs, pgIdempotency] = await Promise.all([
+          dbClient.loadAllPatients(),
+          dbClient.loadAllEncounters(),
+          dbClient.loadAllDoctors(),
+          dbClient.loadAuditLogs(500),
+          dbClient.loadIdempotencyKeys(500),
+        ]);
+
+        this.patients.clear();
+        this.abhaIndex.clear();
+        this.hospitalIdIndex.clear();
+        this.encounters.clear();
+        this.doctors.clear();
+        this.auditLogs = [];
+        this.idempotencyStore.clear();
+
+        for (const p of pgPatients) {
+          this.patients.set(p.id, p);
+          if (p.abhaId) this.abhaIndex.set(p.abhaId.toLowerCase(), p.id);
+          if (p.hospitalPatientId) this.hospitalIdIndex.set(p.hospitalPatientId.toLowerCase(), p.id);
+          this.hospitalIdIndex.set(p.id.toLowerCase(), p.id);
+        }
+
+        for (const e of pgEncounters) {
+          this.encounters.set(e.id, e);
+        }
+
+        for (const d of pgDoctors) {
+          this.doctors.set(d.id, d);
+        }
+
+        this.auditLogs = pgAuditLogs;
+
+        for (const [k, v] of pgIdempotency) {
+          this.idempotencyStore.set(k, v);
+        }
+
+        // Seed default HPR doctors if PostgreSQL doctors table is empty
+        if (this.doctors.size === 0) {
+          this.seedDefaultDoctors();
+          for (const doc of this.doctors.values()) {
+            await dbClient.saveDoctor(doc, true);
+          }
+        }
+
+        // Seed synthetic demo data ONLY if database has 0 patients and demo seeding is allowed
+        const allowDemoSeed = process.env.SEED_DEMO_DATA === 'true' || process.env.NODE_ENV !== 'production';
+        if (this.patients.size === 0 && allowDemoSeed) {
+          this.seedDemoPatientsAndEncounters();
+          for (const pat of this.patients.values()) {
+            await dbClient.savePatient(pat, true);
+          }
+          for (const enc of this.encounters.values()) {
+            await dbClient.saveEncounter(enc, true);
+          }
+          for (const log of this.auditLogs) {
+            await dbClient.saveAuditLog(log, true);
+          }
+        }
+
+        console.log(
+          `[ClinicalStore] Hydrated from PostgreSQL: ${this.patients.size} patients, ${this.encounters.size} encounters, ${this.doctors.size} doctors.`
+        );
+        this.persistenceInitialized = true;
+        return;
+      }
+
+      if (dbClient.isPostgresRequired()) {
+        throw new Error('PostgreSQL DATABASE_URL is required in CLOUD/production mode; refusing to run on ephemeral in-memory storage.');
+      }
+
+      this.persistenceInitialized = true;
+    })();
+
+    try {
+      await this.persistencePromise;
+    } catch (err) {
+      this.persistencePromise = null;
+      throw err;
     }
   }
 
@@ -120,6 +229,10 @@ class ClinicalStore {
   }
 
   public persistToDisk() {
+    // In cloud PostgreSQL mode, never rely on local ephemeral disk for patient records
+    if (dbClient.isConfigured() && (process.env.DEPLOYMENT_MODE === 'CLOUD' || process.env.DEPLOYMENT_MODE === 'CENTRAL_CLOUD')) {
+      return;
+    }
     try {
       safeWriteJson(this.patientsFile, Array.from(this.patients.values()));
       safeWriteJson(this.encountersFile, Array.from(this.encounters.values()));
@@ -129,6 +242,32 @@ class ClinicalStore {
     } catch (err) {
       console.error('[ClinicalStore] Failed to persist data to disk:', err);
     }
+  }
+
+  async persistPatient(patient: Patient): Promise<void> {
+    this.persistToDisk();
+    await dbClient.savePatient(patient);
+  }
+
+  async persistEncounter(encounter: ClinicalEncounter): Promise<void> {
+    this.persistToDisk();
+    await dbClient.saveEncounter(encounter);
+  }
+
+  async persistDoctor(doctor: DoctorUser): Promise<void> {
+    this.persistToDisk();
+    await dbClient.saveDoctor(doctor);
+  }
+
+  async removeDoctor(doctorId: string): Promise<void> {
+    this.persistToDisk();
+    await dbClient.deleteDoctor(doctorId);
+  }
+
+  async persistIdempotency(key: string, result: any): Promise<void> {
+    const entry = this.idempotencyStore.get(key) || { result, createdAt: Date.now() };
+    this.persistToDisk();
+    await dbClient.saveIdempotentResult(key, entry.result, entry.createdAt);
   }
 
   getIdempotentResult(key: string): any | undefined {
@@ -147,9 +286,18 @@ class ClinicalStore {
   }
 
   private seedInitialData() {
+    this.seedDefaultDoctors();
+    this.seedDemoPatientsAndEncounters();
+  }
+
+  private seedDefaultDoctors() {
     // ----------------------------------------------------
     // SEED REGISTERED HEALTHCARE PROFESSIONALS (HPR Registry)
+    // Never hardcode plaintext fallback PINs; hash configured DOCTOR_DEFAULT_PIN if provided
     // ----------------------------------------------------
+    const configuredPin = process.env.DOCTOR_DEFAULT_PIN?.trim();
+    const hashedDefaultPin = configuredPin ? hashStorePin(configuredPin) : undefined;
+
     const defaultDoctors: DoctorUser[] = [
       {
         id: 'DOC_DR_VERMA',
@@ -164,7 +312,7 @@ class ClinicalStore {
         status: 'ON_DUTY',
         phone: '+91 98110 44219',
         email: 'dr.verma@hospital.aiia.gov.in',
-        pin: '1234',
+        ...(hashedDefaultPin ? { pin: hashedDefaultPin } : {}),
         avatarInitials: 'AV',
         joinedAt: '2022-04-10T09:00:00.000Z',
       },
@@ -181,7 +329,7 @@ class ClinicalStore {
         status: 'ON_DUTY',
         phone: '+91 98221 88310',
         email: 'dr.sneha@aiia.gov.in',
-        pin: '1234',
+        ...(hashedDefaultPin ? { pin: hashedDefaultPin } : {}),
         avatarInitials: 'SK',
         joinedAt: '2023-01-15T09:30:00.000Z',
       },
@@ -198,14 +346,16 @@ class ClinicalStore {
         status: 'ACTIVE',
         phone: '+91 97182 33410',
         email: 'dr.priya.nair@hospital.aiia.gov.in',
-        pin: '1234',
+        ...(hashedDefaultPin ? { pin: hashedDefaultPin } : {}),
         avatarInitials: 'PN',
         joinedAt: '2023-08-20T10:00:00.000Z',
       },
     ];
 
     defaultDoctors.forEach((doc) => this.doctors.set(doc.id, doc));
+  }
 
+  private seedDemoPatientsAndEncounters() {
     // ----------------------------------------------------
     // SEED PATIENT A: Emergency Cardiac / Chest Pain Patient
     // ----------------------------------------------------
@@ -709,7 +859,7 @@ class ClinicalStore {
 
       if (comparison.unchanged) {
         console.log(
-          `[PATIENT_IDENTITY_RESOLUTION] Incoming: ${data.fullName} | Candidate: ${existing.id} | Confidence: ${match.matchLevel} (${match.confidence.toFixed(2)}) | Decision: REUSE_EXISTING_PATIENT | Action: NO_OP`
+          `[PATIENT_IDENTITY_RESOLUTION] Candidate: ${existing.id} | Confidence: ${match.matchLevel} (${match.confidence.toFixed(2)}) | Decision: REUSE_EXISTING_PATIENT | Action: NO_OP`
         );
         this.logAudit(existing.id, 'PATIENT', 'PATIENT_IDENTITY_RESOLVED_NOOP', 'Patient', existing.id, {
           confidence: match.confidence,
@@ -759,7 +909,7 @@ class ClinicalStore {
     this.hospitalIdIndex.set(id.toLowerCase(), id);
 
     console.log(
-      `[PATIENT_IDENTITY_RESOLUTION] Incoming: ${data.fullName} | Decision: CREATE_NEW_PATIENT | ID: ${id} | HospitalID: ${hospitalPatientId}`
+      `[PATIENT_IDENTITY_RESOLUTION] Decision: CREATE_NEW_PATIENT | ID: ${id} | HospitalID: ${hospitalPatientId}`
     );
     this.logAudit(id, 'PATIENT', 'PATIENT_REGISTERED', 'Patient', id, { hospitalPatientId });
     this.persistToDisk();
@@ -809,7 +959,7 @@ class ClinicalStore {
 
       if (comparison.unchanged) {
         console.log(
-          `[PATIENT_IDENTITY_RESOLUTION] Incoming: ${patientData.name || patientData.fullName} | Candidate: ${existing.id} | Confidence: ${match.matchLevel} | Decision: REUSE_EXISTING_PATIENT | Action: NO_OP`
+          `[PATIENT_IDENTITY_RESOLUTION] Candidate: ${existing.id} | Confidence: ${match.matchLevel} | Decision: REUSE_EXISTING_PATIENT | Action: NO_OP`
         );
         this.logAudit(existing.id, 'PATIENT', 'PATIENT_IDENTITY_RESOLVED_NOOP', 'Patient', existing.id, {
           confidence: match.confidence,
@@ -978,12 +1128,17 @@ class ClinicalStore {
       .slice(0, 2)
       .toUpperCase() || 'DR';
 
+    const rawPin = doctorData.pin?.trim();
+    const hashedPin = rawPin
+      ? rawPin.startsWith('pbkdf2:') ? rawPin : hashStorePin(rawPin)
+      : undefined;
+
     const doctor: DoctorUser = {
       ...doctorData,
       id,
       avatarInitials: doctorData.avatarInitials || initials,
       status: doctorData.status || 'ACTIVE',
-      pin: doctorData.pin || '1234',
+      ...(hashedPin ? { pin: hashedPin } : {}),
       joinedAt: new Date().toISOString(),
     };
 
@@ -994,6 +1149,7 @@ class ClinicalStore {
       department: doctor.department,
       chamber: doctor.chamber,
     });
+    this.persistToDisk();
     return doctor;
   }
 
@@ -1001,14 +1157,20 @@ class ClinicalStore {
     const existing = this.doctors.get(id);
     if (!existing) return undefined;
 
+    const nextUpdates = { ...updates };
+    if (typeof nextUpdates.pin === 'string' && nextUpdates.pin.trim() && !nextUpdates.pin.startsWith('pbkdf2:')) {
+      nextUpdates.pin = hashStorePin(nextUpdates.pin.trim());
+    }
+
     const updated: DoctorUser = {
       ...existing,
-      ...updates,
+      ...nextUpdates,
     };
     this.doctors.set(id, updated);
     this.logAudit('ADMIN_OFFICER', 'ADMIN', 'DOCTOR_PROFILE_UPDATED', 'DoctorRegistry', id, {
       updatedFields: Object.keys(updates),
     });
+    this.persistToDisk();
     return updated;
   }
 
@@ -1019,6 +1181,7 @@ class ClinicalStore {
     this.logAudit('ADMIN_OFFICER', 'ADMIN', 'DOCTOR_ACCESS_REVOKED', 'DoctorRegistry', id, {
       revokedDoctor: existing.name,
     });
+    this.persistToDisk();
     return true;
   }
 
@@ -1030,7 +1193,7 @@ class ClinicalStore {
     resource: string,
     resourceId?: string,
     details?: Record<string, any>
-  ) {
+  ): AuditLog {
     const log: AuditLog = {
       id: `AUDIT_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       actor,
@@ -1046,6 +1209,13 @@ class ClinicalStore {
     if (this.auditLogs.length > 500) {
       this.auditLogs.pop();
     }
+    this.persistToDisk();
+    if (dbClient.isConfigured()) {
+      dbClient.saveAuditLog(log).catch((err) => {
+        console.warn('[ClinicalStore] Async audit log save warning:', err?.message || err);
+      });
+    }
+    return log;
   }
 
   getAuditLogs(limit: number = 100): AuditLog[] {

@@ -14,6 +14,8 @@
  * - Audio self-test diagnostic
  */
 
+import { getApiAuthToken } from './api';
+
 export type DetailedVoiceState =
   | 'IDLE'
   | 'MIC_PERMISSION_REQUESTED'
@@ -422,13 +424,15 @@ export class LiveVoiceClient {
 
   private initWebSocket(): void {
     const baseUrl = this.getWebSocketBaseUrl();
-    const wsUrl = `${baseUrl}/api/live-voice?encounterId=${encodeURIComponent(
+    const token = getApiAuthToken();
+    const baseWsUrl = `${baseUrl}/api/live-voice?encounterId=${encodeURIComponent(
       this.encounterId
     )}&language=${encodeURIComponent(this.language)}&voice=${encodeURIComponent(
       this.voiceName
     )}&speed=${encodeURIComponent(this.speechSpeed)}`;
+    const wsUrl = token ? `${baseWsUrl}&token=${encodeURIComponent(token)}` : baseWsUrl;
 
-    console.log(`[LiveVoiceClient] Connecting to WebSocket: ${wsUrl}`);
+    console.log(`[LiveVoiceClient] Connecting to WebSocket: ${baseWsUrl}`);
     this.ws = new WebSocket(wsUrl);
     this.ws.binaryType = 'arraybuffer';
 

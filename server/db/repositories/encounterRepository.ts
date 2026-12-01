@@ -24,11 +24,16 @@ export const encounterRepository = {
     mode?: 'GENERAL' | 'AYUSH';
     language?: 'hi' | 'en' | 'mr' | 'gu' | 'bn' | 'ta' | 'te';
   }): Promise<ClinicalEncounter> {
-    return clinicalStore.createEncounter(data);
+    const encounter = clinicalStore.createEncounter(data);
+    await clinicalStore.persistEncounter(encounter);
+    return encounter;
   },
 
   async updateStatus(id: string, status: ClinicalEncounter['status']): Promise<ClinicalEncounter | null> {
     const updated = clinicalStore.updateEncounter(id, { status });
+    if (updated) {
+      await clinicalStore.persistEncounter(updated);
+    }
     return updated || null;
   },
 
@@ -37,6 +42,9 @@ export const encounterRepository = {
       status: 'VERIFIED',
       hisSyncStatus: 'SYNCED',
     });
+    if (updated) {
+      await clinicalStore.persistEncounter(updated);
+    }
     return updated || null;
   },
 };

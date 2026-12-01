@@ -3,7 +3,8 @@
  * Powered by Qwen2.5:7b for patient intake dialogue and natural conversation flow.
  */
 
-import { generateJSON, getOllamaConfig } from './ollama';
+import { generateUnifiedJSON } from './provider';
+import { getOllamaConfig } from './ollama';
 import { CONVERSATION_SYSTEM_PROMPT, buildFollowupPrompt } from './prompts/conversationPrompts';
 
 export interface FollowupQuestionResult {
@@ -15,7 +16,7 @@ export interface FollowupQuestionResult {
 }
 
 /**
- * Continues patient intake conversation using Qwen2.5:7b.
+ * Continues patient intake conversation using configured AI provider (Groq / Gemini / Ollama).
  * Generates an empathetic response and patient-friendly follow-up question.
  */
 export async function generateConversationFollowup(
@@ -27,13 +28,14 @@ export async function generateConversationFollowup(
   const prompt = buildFollowupPrompt(history, latestPatientInput);
 
   try {
-    const result = await generateJSON<FollowupQuestionResult>({
-      model: config.conversationModel,
+    const res = await generateUnifiedJSON<FollowupQuestionResult>({
+      preferredModel: config.conversationModel,
       prompt,
       systemPrompt: CONVERSATION_SYSTEM_PROMPT,
       temperature: 0.3,
     });
 
+    const result = res.data;
     if (!result) return null;
 
     return {

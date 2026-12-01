@@ -28,12 +28,18 @@ export default function App() {
   const [activeAlertsCount, setActiveAlertsCount] = useState<number>(1);
   const [doctorSubView, setDoctorSubView] = useState<'LANDING' | 'QUEUE'>('LANDING');
 
-  // Periodic poll to check for any high triage alerts across encounters
+  // Pre-warm backend on initial page load to absorb Render Free cold start while user reads onboarding
   useEffect(() => {
+    api.checkHealth().catch(() => {});
+  }, []);
+
+  // Periodic poll to check for any high triage alerts across encounters (only when staff authenticated)
+  useEffect(() => {
+    if (!authenticatedDoctor) return;
     checkAlerts();
     const interval = setInterval(checkAlerts, 10000);
     return () => clearInterval(interval);
-  }, []);
+  }, [authenticatedDoctor]);
 
   const checkAlerts = async () => {
     try {

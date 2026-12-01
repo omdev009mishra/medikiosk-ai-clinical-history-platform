@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import http from 'http';
 import https from 'https';
@@ -9,6 +10,11 @@ import { WebSocketServer } from 'ws';
 import { apiRouter } from './server/routes/api';
 import { liveVoiceSessionManager } from './server/services/liveVoiceSession';
 import { clinicalStore } from './server/db/store';
+import { dbClient } from './server/db/dbClient';
+import { initializeClinicalAuditTrail } from './server/services/clinicalAuditService';
+import { hybridSyncService } from './server/services/syncService';
+import { authService } from './server/services/authService';
+import { extractToken } from './server/middleware/authMiddleware';
 import { logger } from './server/utils/logger';
 
 dotenv.config();
@@ -18,13 +24,19 @@ async function startServer() {
   const PORT = Number(process.env.PORT) || 3000;
   const DEPLOYMENT_MODE = process.env.DEPLOYMENT_MODE || 'LOCAL_HOSPITAL';
   const IS_PROD = process.env.NODE_ENV === 'production';
+  const IS_CLOUD = DEPLOYMENT_MODE === 'CLOUD' || DEPLOYMENT_MODE === 'CENTRAL_CLOUD' || process.env.RENDER === 'true';
 
-  // Check for local HTTPS / TLS certificates
+  // Initialize database persistence before accepting traffic (fail loudly if required PostgreSQL is unavailable)
+  await clinicalStore.initializePersistence();
+  await initializeClinicalAuditTrail();
+  await hybridSyncService.initializeFromPostgres();
+
+  // Check for local HTTPS / TLS certificates (never in managed cloud TLS-terminating environments)
   let httpsOptions: { key: Buffer; cert: Buffer } | null = null;
   const certKeyPath = process.env.SSL_KEY_PATH || path.join(process.cwd(), 'certs', 'dev-key.pem');
   const certPath = process.env.SSL_CERT_PATH || path.join(process.cwd(), 'certs', 'dev-cert.pem');
 
-  if (fs.existsSync(certKeyPath) && fs.existsSync(certPath)) {
+  if (!IS_CLOUD && fs.existsSync(certKeyPath) && fs.existsSync(certPath)) {
     try {
       httpsOptions = {
         key: fs.readFileSync(certKeyPath),
@@ -66,13 +78,19 @@ async function startServer() {
   if (customDomain) {
     envOrigins.push(`https://${customDomain}`, `https://www.${customDomain}`);
   }
+  const renderUrl = (process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
+  if (renderUrl) {
+    envOrigins.push(renderUrl);
+  }
   const allowedOriginsSet = new Set([...defaultAllowedOrigins, ...envOrigins]);
 
   const isOriginPermitted = (origin: string): boolean => {
     if (allowedOriginsSet.has(origin)) return true;
     if (DEPLOYMENT_MODE === 'LOCAL_HOSPITAL' || !IS_PROD) return true;
-    // Allow vercel preview and production deployments
+    // Allow Vercel preview and production deployments
     if (/^https:\/\/([a-z0-9-]+\.)?vercel\.app$/.test(origin)) return true;
+    // Allow Render Web Service origins when staging/testing on onrender.com
+    if (/^https:\/\/[a-z0-9-]+\.onrender\.com$/.test(origin)) return true;
     // Allow private hospital LAN networks in local mode
     if (/^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+)(:\d+)?$/.test(origin)) {
       return true;
@@ -80,12 +98,19 @@ async function startServer() {
     return false;
   };
 
-  // Enforce HTTPS redirect in Cloud production mode
+  // Enforce HTTPS redirect in Cloud production mode (exempting internal health probes)
   if (IS_PROD && DEPLOYMENT_MODE === 'CLOUD') {
     app.use((req, res, next) => {
+      if (req.path === '/health' || req.path === '/ready' || req.path === '/api/health' || req.path === '/api/ready') {
+        return next();
+      }
+      const host = req.headers.host || '';
+      if (host.startsWith('localhost') || host.startsWith('127.0.0.1')) {
+        return next();
+      }
       const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
       if (!isHttps) {
-        return res.redirect(301, `https://${req.headers.host}${req.url}`);
+        return res.redirect(301, `https://${host}${req.url}`);
       }
       next();
     });
@@ -158,6 +183,36 @@ async function startServer() {
   // API routes MUST be mounted first
   app.use('/api', apiRouter);
 
+  // Explicit JSON 404 for unmatched /api/* routes (never fall through to SPA index.html)
+  app.use('/api', (req, res) => {
+    res.status(404).json({
+      success: false,
+      error: {
+        code: 'API_ROUTE_NOT_FOUND',
+        message: `API endpoint ${req.method} ${req.originalUrl} not found.`,
+      },
+    });
+  });
+
+  // Global JSON error handler for API & body-parser errors (prevents HTML error fallback)
+  app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (res.headersSent) {
+      return next(err);
+    }
+    const statusCode = Number(err?.status || err?.statusCode) || 500;
+    const isApi = req.path.startsWith('/api') || req.originalUrl.startsWith('/api') || req.accepts('json');
+    if (isApi) {
+      return res.status(statusCode).json({
+        success: false,
+        error: {
+          code: err?.code || 'SERVER_ERROR',
+          message: err?.message || 'Internal server error.',
+        },
+      });
+    }
+    res.status(statusCode).type('text/plain').send(err?.message || 'Internal Server Error');
+  });
+
   // Mount WebSocket server for Gemini Live full-duplex voice streaming
   const wss = new WebSocketServer({ noServer: true });
 
@@ -192,6 +247,32 @@ async function startServer() {
         if (!encounter) {
           console.warn(`[WebSocket Security] Rejected connection for invalid encounterId: ${encounterId}`);
           socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+
+        // 4. Verify session token (cookie or ?token= query param) and encounter ownership
+        const wsToken = url.searchParams.get('token')?.trim() || extractToken(request as any);
+        if (!wsToken) {
+          console.warn(`[WebSocket Security] Rejected unauthenticated WS connection for ${encounterId}`);
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        const wsPayload = authService.verifyToken(wsToken);
+        if (!wsPayload) {
+          console.warn(`[WebSocket Security] Rejected invalid WS token for ${encounterId}`);
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        const isStaff = wsPayload.role === 'DOCTOR' || wsPayload.role === 'ADMIN' || wsPayload.role === 'KIOSK_OPERATOR';
+        const isOwningPatient =
+          wsPayload.role === 'PATIENT' &&
+          (wsPayload.encounterId === encounterId || wsPayload.patientId === encounter.patientId);
+        if (!isStaff && !isOwningPatient) {
+          console.warn(`[WebSocket Security] Rejected unauthorized WS access to ${encounterId}`);
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
           socket.destroy();
           return;
         }
@@ -263,7 +344,8 @@ async function startServer() {
   const shutdown = () => {
     console.log('[MediKiosk Server] Shutting down gracefully...');
     wss.close();
-    server.close(() => {
+    server.close(async () => {
+      await dbClient.close().catch(() => {});
       console.log('[MediKiosk Server] Closed all connections.');
       process.exit(0);
     });
@@ -275,4 +357,5 @@ async function startServer() {
 
 startServer().catch((err) => {
   console.error('[MediKiosk Server Fatal Error]:', err);
+  process.exit(1);
 });

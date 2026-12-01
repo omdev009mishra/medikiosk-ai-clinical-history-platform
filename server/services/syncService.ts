@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { clinicalStore } from '../db/store';
+import { dbClient } from '../db/dbClient';
 import { patientIdentityService } from './patientIdentityService';
 
 const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), 'data');
@@ -67,8 +68,10 @@ export class HybridSyncService {
   }
 
   private init() {
-    // Restore persistent queue from disk
-    this.loadQueueFromDisk();
+    if (!dbClient.isPostgresRequired()) {
+      // Restore persistent queue from disk in local mode
+      this.loadQueueFromDisk();
+    }
 
     // Start periodic connectivity check (every 10 seconds)
     this.checkConnectivity();
@@ -77,6 +80,19 @@ export class HybridSyncService {
     // Start sync processor (every 15 seconds if in local hospital mode)
     if (this.deploymentMode === 'LOCAL_HOSPITAL') {
       this.workerTimer = setInterval(() => this.processSyncQueue(), 15000);
+    }
+  }
+
+  public async initializeFromPostgres(): Promise<void> {
+    if (!dbClient.isConfigured()) return;
+    const items = await dbClient.loadSyncQueue();
+    this.queue.clear();
+    for (const item of items) {
+      const normalized = item as SyncQueueItem;
+      if (normalized.status === 'SYNCING') {
+        normalized.status = 'PENDING';
+      }
+      this.queue.set(normalized.id, normalized);
     }
   }
 
@@ -104,6 +120,9 @@ export class HybridSyncService {
   }
 
   public persistQueueToDisk() {
+    if (dbClient.isConfigured() && this.deploymentMode === 'CLOUD') {
+      return;
+    }
     try {
       if (!fs.existsSync(DATA_DIR)) {
         fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -184,6 +203,11 @@ export class HybridSyncService {
 
     this.queue.set(id, item);
     this.persistQueueToDisk();
+    if (dbClient.isConfigured()) {
+      dbClient.saveSyncItem(item).catch((err) => {
+        console.warn('[HybridSyncService] Failed to persist sync item to PostgreSQL:', err?.message || err);
+      });
+    }
     console.log(
       `[HYBRID_SYNC] Queued local change: ${operation} (${entityType}:${entityId}) | Total pending: ${this.getPendingCount()}`
     );

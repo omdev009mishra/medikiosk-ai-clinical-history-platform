@@ -302,12 +302,12 @@ VOICE & CLINICAL PERSONA:
           }
         } else if (msg.type === 'TEXT_INPUT' && msg.text) {
           const patientText = msg.text.trim();
-          console.log(`[CLINICAL ENGINE] Patient text input: "${patientText}"`);
+          console.log(`[CLINICAL ENGINE] Patient text input received for encounter ${this.encounterId} (chars: ${patientText.length})`);
 
           // Turn deduplication: avoid processing the exact same turn twice within 3.0s
           const now = Date.now();
           if (this.lastProcessedTurnText === patientText && (now - this.lastProcessedTurnTime < 3000)) {
-            console.log(`[CLINICAL ENGINE] Turn already processed for: "${patientText}", avoiding duplicate execution`);
+            console.log(`[CLINICAL ENGINE] Duplicate turn ignored for encounter ${this.encounterId}`);
             return;
           }
 
@@ -316,7 +316,7 @@ VOICE & CLINICAL PERSONA:
 
           if (this.isGeminiLiveActive && this.session) {
             try {
-              console.log(`[GEMINI LIVE] Sending patient text to Gemini Live: "${patientText}"`);
+              console.log(`[GEMINI LIVE] Forwarding patient turn to Gemini Live for encounter ${this.encounterId}`);
               this.session.sendClientContent({
                 turns: [{ role: 'user', parts: [{ text: patientText }] }],
                 turnComplete: true,
@@ -422,7 +422,7 @@ VOICE & CLINICAL PERSONA:
       const transcript = (whisperResult.text || whisperResult.transcript || '').trim();
 
       if (transcript) {
-        console.log(`[FALLBACK STT] Final transcript: "${transcript}"`);
+        console.log(`[FALLBACK STT] Final transcript ready for encounter ${this.encounterId} (chars: ${transcript.length})`);
         this.currentUserTurnText = transcript;
 
         // Send to client
@@ -456,13 +456,13 @@ VOICE & CLINICAL PERSONA:
       this.lastProcessedTurnText = patientText;
       this.lastProcessedTurnTime = Date.now();
 
-      console.log(`[AI] Processing patient answer: "${patientText}"`);
+      console.log(`[AI] Processing patient turn for encounter ${this.encounterId} (chars: ${patientText.length})`);
       const turnRes = await adaptiveInterviewService.processResponse(this.encounterId, patientText, this.language);
 
       const nextQuestion = turnRes.aiResponse?.message || turnRes.nextQuestion || (
         this.language === 'hi' ? 'कृपया इसके बारे में थोड़ा और बताएं।' : 'Could you tell me more about that?'
       );
-      console.log(`[AI] Next question generated: "${nextQuestion}"`);
+      console.log(`[AI] Next question generated for encounter ${this.encounterId} (chars: ${nextQuestion.length})`);
 
       await this.recordTurn('ASSISTANT', nextQuestion);
 
@@ -505,7 +505,7 @@ VOICE & CLINICAL PERSONA:
     }
   }
 
-  private handleGeminiMessage(msg: any): void {
+  private async handleGeminiMessage(msg: any): Promise<void> {
     try {
       // 1. Barge-in / Interruption detected natively by Gemini Live server VAD
       if (msg.serverContent?.interrupted) {
@@ -544,7 +544,7 @@ VOICE & CLINICAL PERSONA:
       if (msg.serverContent?.inputTranscription?.text) {
         const userText = msg.serverContent.inputTranscription.text.trim();
         if (userText) {
-          console.log(`[GEMINI LIVE] Patient transcript: "${userText}"`);
+          console.log(`[GEMINI LIVE] Patient transcript received for encounter ${this.encounterId} (chars: ${userText.length})`);
           this.currentUserTurnText = userText;
           this.sendToClient({
             type: 'USER_TRANSCRIPT',
@@ -610,6 +610,7 @@ VOICE & CLINICAL PERSONA:
                 emergencyDetails: encounter.emergencyDetails,
                 alerts: encounter.alerts,
               });
+              await clinicalStore.persistEncounter(encounter);
             }
             this.sendToClient({
               type: 'EMERGENCY_DETECTED',
@@ -692,6 +693,7 @@ VOICE & CLINICAL PERSONA:
           history: encounter.history,
           ...({ conversationHistory: state.conversationHistory } as any),
         });
+        await clinicalStore.persistEncounter(encounter);
       }
     } catch (err) {
       console.error(`[LiveVoiceSession] Error recording turn:`, err);

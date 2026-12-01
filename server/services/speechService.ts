@@ -2,6 +2,7 @@ import { spawn } from 'child_process';
 import path from 'path';
 import fs from 'fs';
 import { indicConformerAdapter, indicTtsAdapter } from './ai4bharat';
+import { isRealApiKey } from '../ai/provider';
 
 /**
  * Express Speech Recognition & Neural Synthesis Service
@@ -438,7 +439,7 @@ export async function transcribeAudio(
     const normalizedTranscript = data.normalizedTranscript || data.normalized_transcript || data.transcript || data.text || '';
     const transcriptText = normalizedTranscript || rawTranscript;
     console.log(`[PIPECAT DEBUG] Turn orchestrated by: ${data.orchestratedBy || 'pipecat'} (Duration: ${data.duration}s, Language: ${data.detectedLanguage || data.language})`);
-    console.log(`[VOICE DEBUG 12] Transcript (Normalized): "${normalizedTranscript}", Raw: "${rawTranscript}"`);
+    console.log(`[VOICE DEBUG 12] Transcript generated (chars: ${transcriptText.length})`);
     return {
       success: data.success ?? true,
       text: transcriptText,
@@ -495,10 +496,58 @@ export async function transcribeAudio(
       console.warn('[Speech Client Retry Failed]:', retryErr);
     }
 
+    // Fallback to Groq Whisper Free API (whisper-large-v3-turbo) if GROQ_API_KEY is configured
+    const groqApiKey = (process.env.GROQ_API_KEY || '').trim();
+    if (isRealApiKey(groqApiKey)) {
+      try {
+        const startTime = Date.now();
+        const groqForm = new FormData();
+        const blob = new Blob([fileBuffer], { type: mimeType });
+        groqForm.append('file', blob, fileName);
+        groqForm.append('model', process.env.GROQ_WHISPER_MODEL || 'whisper-large-v3-turbo');
+        if (language && language !== 'auto') {
+          groqForm.append('language', language.split('-')[0]);
+        }
+
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 30000);
+        const groqRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${groqApiKey}` },
+          body: groqForm,
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+
+        if (groqRes.ok) {
+          const groqData: any = await groqRes.json();
+          const text = (groqData?.text || '').trim();
+          if (text) {
+            return {
+              success: true,
+              text,
+              transcript: text,
+              rawTranscript: text,
+              normalizedTranscript: text,
+              language: groqData?.language || language,
+              processingTimeMs: Date.now() - startTime,
+              provider: 'groq_whisper',
+              orchestratedBy: 'groq-whisper-large-v3-turbo',
+            };
+          }
+        } else {
+          const errBody = await groqRes.text().catch(() => '');
+          console.warn(`[speechService] Groq Whisper returned HTTP ${groqRes.status}: ${errBody.slice(0, 150)}`);
+        }
+      } catch (groqErr: any) {
+        console.warn('[speechService] Groq Whisper fallback failed:', groqErr?.message || groqErr);
+      }
+    }
+
     return {
       success: false,
       text: '',
-      error: 'Voice service is temporarily unavailable. Please type your response or ask for assistance.',
+      error: 'Voice service is temporarily unavailable. Please type your response or use browser voice input.',
       errorCode: 'SPEECH_SERVICE_UNAVAILABLE',
     };
   }

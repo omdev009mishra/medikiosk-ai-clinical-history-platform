@@ -25,10 +25,16 @@ export const patientRepository = {
     phoneNumber: string;
     abhaId?: string;
   }): Promise<Patient> {
-    return clinicalStore.registerPatient(data);
+    const patient = clinicalStore.registerPatient(data);
+    await clinicalStore.persistPatient(patient);
+    return patient;
   },
 
   async update(id: string, updates: Partial<Patient>): Promise<Patient | null> {
-    return clinicalStore.updatePatient(id, updates);
+    const updated = clinicalStore.updatePatient(id, updates);
+    if (updated) {
+      await clinicalStore.persistPatient(updated);
+    }
+    return updated || null;
   },
 };

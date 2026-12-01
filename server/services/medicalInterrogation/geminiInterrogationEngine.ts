@@ -1,60 +1,10 @@
-import { GoogleGenAI } from '@google/genai';
 import { processDeterministicTurn } from '../ai4bharat/deterministicClinicalEngine';
+import { generateUnifiedJSON } from '../../ai/provider';
 import {
   GeminiResponse,
   InterrogationTurnParams,
   StructuredMedicalHistory,
 } from './types';
-
-const CANDIDATE_MODELS = [
-  process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite',
-  'gemini-3.1-flash-lite',
-  'gemini-3.6-flash',
-  'gemini-flash-latest',
-];
-
-let aiClient: GoogleGenAI | null = null;
-
-function getAiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
-    return null;
-  }
-  if (!aiClient) {
-    aiClient = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
-  }
-  return aiClient;
-}
-
-function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMsg: string): Promise<T> {
-  let timer: NodeJS.Timeout;
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(timeoutMsg)), ms);
-  });
-  return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
-}
-
-function cleanJsonResponse(raw: string): any {
-  let cleaned = (raw || '').trim();
-  if (cleaned.startsWith('```json')) {
-    cleaned = cleaned.replace(/^```json\s*/i, '').replace(/\s*```$/, '');
-  } else if (cleaned.startsWith('```')) {
-    cleaned = cleaned.replace(/^```\s*/i, '').replace(/\s*```$/, '');
-  }
-  const firstBrace = cleaned.indexOf('{');
-  const lastBrace = cleaned.lastIndexOf('}');
-  if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
-    cleaned = cleaned.substring(firstBrace, lastBrace + 1);
-  }
-  return JSON.parse(cleaned);
-}
 
 export const MEDICAL_SYSTEM_INSTRUCTION = `You are MediKiosk AI, a warm, highly empathetic, and professional hospital clinical intake assistant.
 Your job is to listen attentively, reassure the patient, and collect relevant health information through a calm, natural, and respectful conversation before they see the doctor.
@@ -202,99 +152,6 @@ export function getFallbackInitialQuestion(language: string): GeminiResponse {
   };
 }
 
-
-/**
- * Executes prompt with Gemini candidate models with timeout and retry
- */
-async function generateWithGeminiFallback(
-  ai: GoogleGenAI,
-  prompt: string,
-  options: { systemInstruction: string; temperature?: number }
-): Promise<any> {
-  let lastError: any = null;
-
-  for (const model of CANDIDATE_MODELS) {
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      try {
-        const response = await withTimeout(
-          ai.models.generateContent({
-            model,
-            contents: prompt,
-            config: {
-              systemInstruction: options.systemInstruction,
-              responseMimeType: 'application/json',
-              temperature: options.temperature ?? 0.2,
-            },
-          }),
-          25000,
-          `Model ${model} timed out after 25s`
-        );
-
-        const text = response.text || '{}';
-        return cleanJsonResponse(text);
-      } catch (err: any) {
-        lastError = err;
-        const msg = err?.message || String(err);
-        const status = err?.status || err?.code;
-        const isTransient =
-          status === 503 ||
-          status === 429 ||
-          msg.includes('503') ||
-          msg.includes('429') ||
-          msg.includes('timed out') ||
-          msg.includes('high demand') ||
-          msg.includes('UNAVAILABLE') ||
-          msg.includes('RESOURCE_EXHAUSTED');
-
-        console.warn(`[Gemini Interrogation] Model ${model} (attempt ${attempt}) failed: ${msg}`);
-
-        if (isTransient && attempt < 2) {
-          await new Promise((resolve) => setTimeout(resolve, 400 + Math.random() * 200));
-        } else {
-          break; // Try next candidate model
-        }
-      }
-    }
-  }
-
-  throw lastError || new Error('All Gemini candidate models failed.');
-}
-
-/**
- * Resilient Local AI Fallback (Local Ollama qwen2.5:7b)
- * Used if Gemini API Key is not configured or in case of network disconnect.
- */
-async function generateWithLocalFallback(prompt: string, systemInstruction: string): Promise<any> {
-  const ollamaUrl = process.env.OLLAMA_BASE_URL || 'http://localhost:11434';
-  const model = process.env.CONVERSATION_MODEL || 'qwen2.5:7b';
-
-  console.log(`[Medical Interrogation Engine] Using local Ollama fallback (${model})...`);
-
-  const res = await fetch(`${ollamaUrl}/api/chat`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      model,
-      format: 'json',
-      stream: false,
-      messages: [
-        { role: 'system', content: systemInstruction },
-        { role: 'user', content: prompt },
-      ],
-      options: {
-        temperature: 0.2,
-      },
-    }),
-  });
-
-  if (!res.ok) {
-    throw new Error(`Ollama fallback responded with status ${res.status}`);
-  }
-
-  const data = await res.json();
-  const content = data.message?.content || '{}';
-  return cleanJsonResponse(content);
-}
 
 /**
  * Main Medical Interrogation Turn Generator
@@ -487,38 +344,29 @@ Return ONLY a valid JSON object matching this schema:
 `;
   }
 
-  const ai = getAiClient();
+  const aiResult = await generateUnifiedJSON<any>({
+    prompt,
+    systemPrompt: MEDICAL_SYSTEM_INSTRUCTION,
+    temperature: 0.2,
+    preferredModel: process.env.CONVERSATION_MODEL || 'qwen2.5:7b',
+  });
 
-  if (ai) {
-    try {
-      const parsed = await generateWithGeminiFallback(ai, prompt, {
-        systemInstruction: MEDICAL_SYSTEM_INSTRUCTION,
-        temperature: 0.2,
-      });
-      return normalizeGeminiResponse(parsed, language, questionNumber, structuredHistory);
-    } catch (geminiErr: any) {
-      console.warn(`[Gemini Interrogation Engine] Gemini error: ${geminiErr?.message}. Falling back to local AI...`);
-    }
+  if (aiResult.data && typeof aiResult.data === 'object') {
+    return normalizeGeminiResponse(aiResult.data, language, questionNumber, structuredHistory);
   }
 
-  // Fallback to local Ollama AI
-  try {
-    const localResult = await generateWithLocalFallback(prompt, MEDICAL_SYSTEM_INSTRUCTION);
-    return normalizeGeminiResponse(localResult, language, questionNumber, structuredHistory);
-  } catch (localErr: any) {
-    console.warn('[Medical Interrogation Engine] Both Gemini and local AI unavailable; falling back to deterministic clinical engine:', localErr?.message || localErr);
-    if (isInitial) {
-      return getFallbackInitialQuestion(language);
-    }
-    return processDeterministicTurn({
-      history,
-      latestAnswer,
-      questionNumber,
-      structuredHistory,
-      language,
-      isInitial,
-    });
+  console.warn('[Medical Interrogation Engine] External/local LLMs unavailable; falling back to deterministic clinical engine.');
+  if (isInitial) {
+    return getFallbackInitialQuestion(language);
   }
+  return processDeterministicTurn({
+    history,
+    latestAnswer,
+    questionNumber,
+    structuredHistory,
+    language,
+    isInitial,
+  });
 }
 
 /**

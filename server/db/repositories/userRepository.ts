@@ -17,34 +17,32 @@ function hashSeedPassword(pwd: string): string {
   return `pbkdf2:100000:${salt}:${hash}`;
 }
 
-const doctorPin = (process.env.DOCTOR_DEFAULT_PIN || '4829').trim();
-const adminPin = (process.env.ADMIN_DEFAULT_PIN || '7391').trim();
+const userStore: Map<string, AppUser> = new Map();
 
-const userStore: Map<string, AppUser> = new Map([
-  [
-    'dr.verma@hospital.aiia.gov.in',
-    {
-      id: 'DOC_DR_VERMA',
-      email: 'dr.verma@hospital.aiia.gov.in',
-      name: 'Dr. Alok Verma',
-      role: 'DOCTOR',
-      passwordHash: hashSeedPassword(doctorPin),
-    },
-  ],
-  [
-    'admin@hospital.aiia.gov.in',
-    {
-      id: 'ADMIN_SUPERINTENDENT',
-      email: 'admin@hospital.aiia.gov.in',
-      name: 'OPD Admin Superintendent',
-      role: 'ADMIN',
-      passwordHash: hashSeedPassword(adminPin),
-    },
-  ],
-]);
+const configuredDoctorPin = process.env.DOCTOR_DEFAULT_PIN?.trim();
+if (configuredDoctorPin) {
+  userStore.set('dr.verma@hospital.aiia.gov.in', {
+    id: 'DOC_DR_VERMA',
+    email: 'dr.verma@hospital.aiia.gov.in',
+    name: 'Dr. Alok Verma',
+    role: 'DOCTOR',
+    passwordHash: hashSeedPassword(configuredDoctorPin),
+  });
+}
+
+const configuredAdminPin = process.env.ADMIN_DEFAULT_PIN?.trim();
+if (configuredAdminPin) {
+  userStore.set('admin@hospital.aiia.gov.in', {
+    id: 'ADMIN_SUPERINTENDENT',
+    email: 'admin@hospital.aiia.gov.in',
+    name: 'OPD Admin Superintendent',
+    role: 'ADMIN',
+    passwordHash: hashSeedPassword(configuredAdminPin),
+  });
+}
 
 /**
- * User Repository Layer (Phase 6.1 & 6.6 - Hardened Security)
+ * User Repository Layer (Phase 6.1 & 6.6 - Hardened Security, No Hardcoded Default PINs)
  */
 export const userRepository = {
   async findByEmail(email: string): Promise<AppUser | null> {

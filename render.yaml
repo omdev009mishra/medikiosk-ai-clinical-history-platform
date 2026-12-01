@@ -1,0 +1,43 @@
+# Render Blueprint for MediKiosk Free Backend Web Service
+# Deployable on Render Free plan with Neon Free PostgreSQL (deterministic AI fallback by default)
+services:
+  - type: web
+    name: medikiosk-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    branch: feature/free-backend-migration
+    plan: free
+    region: ohio
+    healthCheckPath: /api/ready
+    autoDeploy: false
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DEPLOYMENT_MODE
+        value: CLOUD
+      - key: REQUIRE_POSTGRES
+        value: "true"
+      - key: ENABLE_S3
+        value: "false"
+      - key: CROSS_SITE_COOKIES
+        value: "true"
+      - key: SESSION_COOKIE_SECURE
+        value: "true"
+      - key: AI_PROVIDER
+        value: deterministic
+      - key: MEDIKIOSK_MODE
+        value: browser_voice
+      - key: ALLOWED_ORIGINS
+        value: https://medikioskai.online,https://www.medikioskai.online
+      - key: DATABASE_URL
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: JWT_SECRET
+        generateValue: true
+      - key: DOCTOR_DEFAULT_PIN
+        sync: false
+      - key: ADMIN_DEFAULT_PIN
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false

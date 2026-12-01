@@ -122,7 +122,7 @@ export interface DocumentRecord {
   mimeType: string;
   uploadDate: string;
   extractedText?: string;
-  processingStatus: 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED';
+  processingStatus: 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED' | 'NEEDS_MANUAL_REVIEW';
   previewDataUri?: string;
   extractedEntities?: {
     diagnoses: Array<{ name: string; date?: string; confidence: number }>;

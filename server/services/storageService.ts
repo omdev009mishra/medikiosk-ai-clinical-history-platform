@@ -39,12 +39,10 @@ export class StorageService {
 
   /**
    * Returns whether S3 should be used for storage.
-   * Active in CLOUD deployment mode or when ENABLE_S3 is explicitly true.
-   * In LOCAL_HOSPITAL mode, local persistent storage is retained.
+   * Only active when ENABLE_S3=true is explicitly set (prevents AWS S3 SDK timeouts on free non-AWS hosts).
    */
   public shouldUseS3(): boolean {
-    const mode = process.env.DEPLOYMENT_MODE;
-    return (mode === 'CLOUD' || process.env.ENABLE_S3 === 'true') && Boolean(this.s3Bucket);
+    return process.env.ENABLE_S3 === 'true' && Boolean(this.s3Bucket);
   }
 
   public getBucket(): string {

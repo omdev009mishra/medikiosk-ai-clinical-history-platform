@@ -161,6 +161,7 @@ export const adaptiveInterviewService = {
         history: enc.history,
         ...({ conversationHistory: state.conversationHistory } as any),
       });
+      await clinicalStore.persistEncounter(enc);
     }
 
     const questionObj: StandardizedQuestion = {
@@ -205,16 +206,8 @@ export const adaptiveInterviewService = {
   ): Promise<InterviewTurnResponse> {
     const state = await this.getOrCreateState(encounterId, language);
 
-    const previousPatientTurn = [...state.conversationHistory].reverse().find((m) => m.role === 'PATIENT');
-    const previousMessage = previousPatientTurn ? previousPatientTurn.content : '(none)';
-
-    console.log(`[MEDICAL DEBUG] Patient transcript received: "${patientAnswer}"`);
-    console.log(`[MEDICAL DEBUG] Conversation turns: ${state.conversationHistory.length}`);
-    console.log(`[MEDICAL DEBUG] Previous patient message: "${previousMessage}"`);
+    console.log(`[MEDICAL DEBUG] Patient turn received for encounter ${encounterId} (chars: ${patientAnswer.length}, turns: ${state.conversationHistory.length})`);
     console.log('[MEDICAL DEBUG] Generating next question');
-
-    console.log('[INTERVIEW STATE BEFORE]', JSON.stringify(state.knownInformation));
-    console.log('[TRANSCRIPT RECEIVED]', patientAnswer);
 
     // Record patient turn in conversation history
     state.conversationHistory.push({
@@ -261,6 +254,7 @@ export const adaptiveInterviewService = {
           emergencyDetails: activeEncounter.emergencyDetails,
           alerts: activeEncounter.alerts,
         });
+        await clinicalStore.persistEncounter(activeEncounter);
       }
 
       state.conversationHistory.push({
@@ -450,6 +444,7 @@ export const adaptiveInterviewService = {
             structuredHistory: (encounter as any).structuredHistory,
           } as any),
         });
+        await clinicalStore.persistEncounter(encounter);
       }
     }
 
@@ -511,6 +506,7 @@ export const adaptiveInterviewService = {
           emergencyDetails: encounter.emergencyDetails,
           alerts: encounter.alerts,
         });
+        await clinicalStore.persistEncounter(encounter);
       }
 
       state.conversationHistory.push({
@@ -634,6 +630,7 @@ export const adaptiveInterviewService = {
         history: activeEnc.history,
         ...({ conversationHistory: state.conversationHistory } as any),
       });
+      await clinicalStore.persistEncounter(activeEnc);
     }
 
     const formattedOptions: InterviewOption[] = (aiOutput.options || []).map((opt, idx) => ({
@@ -740,6 +737,7 @@ export const adaptiveInterviewService = {
         // 3. Clinical Validation Pipeline: Cross-checks contradictions with prior OCR records
         runValidationPipeline(encounter);
         clinicalStore.updateEncounter(encounterId, encounter);
+        await clinicalStore.persistEncounter(encounter);
       }
 
       state.status = 'COMPLETED';

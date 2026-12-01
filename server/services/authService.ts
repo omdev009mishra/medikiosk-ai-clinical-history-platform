@@ -7,6 +7,8 @@ export interface AuthTokenPayload {
   name: string;
   role: 'PATIENT' | 'KIOSK_OPERATOR' | 'DOCTOR' | 'ADMIN';
   sessionId?: string;
+  patientId?: string;
+  encounterId?: string;
 }
 
 interface DecodedToken extends AuthTokenPayload {
@@ -15,11 +17,19 @@ interface DecodedToken extends AuthTokenPayload {
   exp: number;
 }
 
-// Generate or read persistent session secret
-let serverSessionSecret = process.env.SESSION_SECRET || '';
+// Read persistent session secret (required in production / managed cloud deployments)
+let serverSessionSecret = (process.env.SESSION_SECRET || process.env.JWT_SECRET || '').trim();
+const isCloudOrProd =
+  process.env.NODE_ENV === 'production' ||
+  process.env.DEPLOYMENT_MODE === 'CLOUD' ||
+  process.env.DEPLOYMENT_MODE === 'CENTRAL_CLOUD' ||
+  process.env.RENDER === 'true';
+
 if (!serverSessionSecret || serverSessionSecret.length < 16) {
-  if (process.env.NODE_ENV === 'production') {
-    console.warn('[SECURITY WARNING] SESSION_SECRET is not set in production. Generating an ephemeral 256-bit cryptographically secure key.');
+  if (isCloudOrProd) {
+    throw new Error(
+      '[SECURITY FATAL] SESSION_SECRET (or JWT_SECRET) must be configured with at least 16 characters in production/cloud deployments.'
+    );
   }
   serverSessionSecret = crypto.randomBytes(32).toString('hex');
 }
@@ -231,6 +241,8 @@ export const authService = {
         name: decoded.name,
         role: decoded.role,
         sessionId: decoded.sessionId,
+        patientId: decoded.patientId,
+        encounterId: decoded.encounterId,
       };
     } catch {
       return null;

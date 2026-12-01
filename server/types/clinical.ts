@@ -143,7 +143,7 @@ export interface DocumentRecord {
   ocrConfidence?: number;
   needsReview?: boolean;
   minConfidenceThreshold?: number;
-  processingStatus: 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED';
+  processingStatus: 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED' | 'NEEDS_MANUAL_REVIEW';
   previewDataUri?: string;
   extractedEntities?: {
     diagnoses: Array<{ name: string; date?: string; confidence: number }>;

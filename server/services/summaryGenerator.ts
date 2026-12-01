@@ -92,7 +92,9 @@ export async function generateEncounterSummary(encounter: ClinicalEncounter): Pr
     patientId: encounter.patientId,
     status: 'DRAFT',
     generatedAt: new Date().toISOString(),
-    generatedBy: 'MediKiosk Clinical AI Engine (Local Ollama - medgemma1.5:latest)',
+    generatedBy: aiSummarySections
+      ? `MediKiosk Clinical AI Engine (${process.env.GROQ_API_KEY ? (process.env.GROQ_MODEL || 'Groq LLM') : (process.env.AI_PROVIDER || 'LLM')})`
+      : 'MediKiosk Clinical Structured Summary Engine (Deterministic)',
     verifiedBy: null,
     verifiedAt: null,
     sections: finalSections,

@@ -1,9 +1,10 @@
 /**
  * Medical AI Service
- * Powered by medgemma1.5:latest for clinical entity extraction, document processing, and case summarization.
+ * Uses Unified AI Provider (Groq / Gemini / local Ollama) with safe null fallback.
  */
 
-import { generateJSON, getOllamaConfig } from './ollama';
+import { generateUnifiedJSON } from './provider';
+import { getOllamaConfig } from './ollama';
 import {
   MEDICAL_EXTRACTION_SYSTEM_PROMPT,
   buildClinicalExtractionPrompt,
@@ -89,14 +90,14 @@ export async function extractClinicalInformation(
   const extractionPrompt = buildClinicalExtractionPrompt(prompt, context);
 
   try {
-    const result = await generateJSON<StructuredClinicalExtraction>({
-      model: config.medicalModel,
+    const result = await generateUnifiedJSON<StructuredClinicalExtraction>({
+      preferredModel: config.medicalModel,
       prompt: extractionPrompt,
       systemPrompt: MEDICAL_EXTRACTION_SYSTEM_PROMPT,
       temperature: 0.1,
     });
 
-    return result;
+    return result.data;
   } catch (err) {
     console.error('[Medical AI Extraction Error]:', err);
     return null;
@@ -124,15 +125,15 @@ export async function extractDocumentData(
   }
 
   try {
-    const result = await generateJSON<DocumentExtractionResult>({
-      model: config.medicalModel,
+    const result = await generateUnifiedJSON<DocumentExtractionResult>({
+      preferredModel: config.medicalModel,
       prompt,
       systemPrompt: DOCUMENT_OCR_SYSTEM_PROMPT,
       imageBase64,
       temperature: 0.1,
     });
 
-    return result;
+    return result.data;
   } catch (err) {
     console.error('[Medical AI Document Processing Error]:', err);
     return null;
@@ -140,21 +141,21 @@ export async function extractDocumentData(
 }
 
 /**
- * Generates institutional case-taking summary using MedGemma 1.5.
+ * Generates institutional case-taking summary using unified AI provider.
  */
 export async function generatePhysicianSummary(clinicalData: any): Promise<PhysicianSummarySections | null> {
   const config = getOllamaConfig();
   const prompt = buildPhysicianSummaryPrompt(clinicalData);
 
   try {
-    const result = await generateJSON<PhysicianSummarySections>({
-      model: config.medicalModel,
+    const result = await generateUnifiedJSON<PhysicianSummarySections>({
+      preferredModel: config.medicalModel,
       prompt,
       systemPrompt: PHYSICIAN_SUMMARY_SYSTEM_PROMPT,
       temperature: 0.1,
     });
 
-    return result;
+    return result.data;
   } catch (err) {
     console.error('[Medical AI Summary Error]:', err);
     return null;

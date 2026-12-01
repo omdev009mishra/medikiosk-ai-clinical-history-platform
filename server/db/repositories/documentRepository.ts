@@ -15,6 +15,7 @@ export const documentRepository = {
     if (encounter) {
       encounter.documents.push(document);
       clinicalStore.updateEncounter(encounterId, { documents: encounter.documents });
+      await clinicalStore.persistEncounter(encounter);
     }
     return document;
   },

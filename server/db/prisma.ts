@@ -1,16 +1,19 @@
-import { clinicalStore } from './store';
+import { dbClient } from './dbClient';
 
 /**
- * Prisma & DB Layer Initialization Module
- * Provides seamless repository routing between PostgreSQL database and local persistent store adapter.
+ * DB Layer Status Module
+ * Reports live status from DatabaseClient (PostgreSQL or verified local file-backed store).
  */
 export const isPostgresConfigured = (): boolean => {
-  return Boolean(process.env.DATABASE_URL && process.env.DATABASE_URL.startsWith('postgres'));
+  return dbClient.isConfigured();
 };
 
-export const getDbStatus = async (): Promise<{ status: string; engine: string }> => {
-  if (isPostgresConfigured()) {
-    return { status: 'healthy', engine: 'PostgreSQL (Prisma ORM)' };
-  }
-  return { status: 'healthy', engine: 'MediKiosk Persistent Store Adapter' };
+export const getDbStatus = async (): Promise<{ status: string; engine: string; connected: boolean; error?: string }> => {
+  const health = await dbClient.checkHealth();
+  return {
+    status: health.status,
+    engine: health.provider === 'postgresql' ? 'PostgreSQL (Neon/pg)' : 'MediKiosk Persistent Store Adapter',
+    connected: health.connected,
+    ...(health.error ? { error: health.error } : {}),
+  };
 };

@@ -31,8 +31,10 @@ export function getApiBaseUrl(): string {
 }
 
 let activeAuthToken: string | null = null;
+let patientSessionToken: string | null = null;
 if (typeof window !== 'undefined' && window.sessionStorage) {
   activeAuthToken = window.sessionStorage.getItem('medikiosk_auth_token');
+  patientSessionToken = window.sessionStorage.getItem('medikiosk_patient_token');
 }
 
 export function setApiAuthToken(token: string | null): void {
@@ -46,15 +48,27 @@ export function setApiAuthToken(token: string | null): void {
   }
 }
 
-export function getApiAuthToken(): string | null {
-  return activeAuthToken;
+export function setPatientSessionToken(token: string | null): void {
+  patientSessionToken = token;
+  if (typeof window !== 'undefined' && window.sessionStorage) {
+    if (token) {
+      window.sessionStorage.setItem('medikiosk_patient_token', token);
+    } else {
+      window.sessionStorage.removeItem('medikiosk_patient_token');
+    }
+  }
 }
 
-// Cross-origin Cloud Run API calls need credentials (cookies) and Bearer auth header
+export function getApiAuthToken(): string | null {
+  return activeAuthToken || patientSessionToken;
+}
+
+// Cross-origin API calls need credentials (cookies) and Bearer auth header
 const apiFetch = (input: RequestInfo | URL, init: RequestInit = {}) => {
   const headers = new Headers(init.headers || {});
-  if (activeAuthToken && !headers.has('Authorization')) {
-    headers.set('Authorization', `Bearer ${activeAuthToken}`);
+  const token = activeAuthToken || patientSessionToken;
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
   }
   return fetch(input, { ...init, headers, credentials: 'include' });
 };
@@ -81,7 +95,7 @@ let activeEncounterKey: string | null = null;
 export async function safeFetchJson<T = any>(
   input: RequestInfo | URL,
   init: RequestInit = {},
-  retries: number = 2
+  retries: number = 3
 ): Promise<T> {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : (input as Request).url;
   let attempt = 0;
@@ -139,9 +153,12 @@ export async function safeFetchJson<T = any>(
       if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
         throw err;
       }
-      // If retries remain, wait with exponential backoff (300ms, 600ms)
+      // Retry transient 502/503/504 or network errors (supports Render free-tier cold start wakeup)
       if (attempt <= retries) {
-        const delay = Math.min(300 * Math.pow(2, attempt - 1), 1200);
+        const isColdStart = err instanceof ApiError && (err.status === 502 || err.status === 503 || err.status === 504);
+        const delay = isColdStart
+          ? Math.min(2500 * attempt, 8000)
+          : Math.min(300 * Math.pow(2, attempt - 1), 1200);
         await new Promise((resolve) => setTimeout(resolve, delay));
       }
     }
@@ -214,6 +231,11 @@ export interface EncounterExportJsonResponse {
 }
 
 export const api = {
+  async checkHealth(): Promise<any> {
+    const res = await fetch(`${API_BASE}/health`, { method: 'GET' });
+    return res.ok ? res.json() : null;
+  },
+
   // Auth
   async loginDoctor(pin: string, doctorId: string = 'DOC_DR_VERMA') {
     const data = await safeFetchJson<any>(`${API_BASE}/auth/login`, {
@@ -295,25 +317,34 @@ export const api = {
     return safeFetchJson(`${API_BASE}/patients/${id}`);
   },
 
-  async createPatient(patient: Partial<Patient>): Promise<{ success: boolean; data: Patient; error?: string }> {
-    return safeFetchJson(`${API_BASE}/patients`, {
+  async createPatient(patient: Partial<Patient>): Promise<{ success: boolean; data: Patient; token?: string; error?: string }> {
+    const data = await safeFetchJson<{ success: boolean; data: Patient; token?: string; error?: string }>(`${API_BASE}/patients`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patient),
     });
+    if (data.success && data.token) {
+      setPatientSessionToken(data.token);
+    }
+    return data;
   },
 
   // Encounters
-  async createEncounter(patientId: string, mode: 'GENERAL' | 'AYUSH' = 'GENERAL', language: string = 'hi'): Promise<{ success: boolean; data: ClinicalEncounter }> {
+  async createEncounter(patientId: string, mode: 'GENERAL' | 'AYUSH' = 'GENERAL', language: string = 'hi'): Promise<{ success: boolean; data: ClinicalEncounter; token?: string }> {
     const callKey = `${patientId}_${mode}_${language}`;
     if (activeEncounterPromise && activeEncounterKey === callKey) {
       return activeEncounterPromise;
     }
 
-    const promise = safeFetchJson<{ success: boolean; data: ClinicalEncounter }>(`${API_BASE}/encounters`, {
+    const promise = safeFetchJson<{ success: boolean; data: ClinicalEncounter; token?: string }>(`${API_BASE}/encounters`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ patientId, mode, language }),
+    }).then((data) => {
+      if (data.success && data.token) {
+        setPatientSessionToken(data.token);
+      }
+      return data;
     }).finally(() => {
       if (activeEncounterKey === callKey) {
         activeEncounterPromise = null;
@@ -541,11 +572,15 @@ export const api = {
     phoneNumber: string;
     abhaId?: string;
   }) {
-    return safeFetchJson(`${API_BASE}/patients`, {
+    const data = await safeFetchJson(`${API_BASE}/patients`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patientData),
     });
+    if (data?.success && data?.token) {
+      setPatientSessionToken(data.token);
+    }
+    return data;
   },
 
   async searchPatients(query: string) {
@@ -561,11 +596,15 @@ export const api = {
   },
 
   async createPatientEncounter(patientId: string, options: { mode?: string; language?: string }) {
-    return safeFetchJson(`${API_BASE}/patients/${patientId}/encounters`, {
+    const data = await safeFetchJson(`${API_BASE}/patients/${patientId}/encounters`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(options),
     });
+    if (data?.success && data?.token) {
+      setPatientSessionToken(data.token);
+    }
+    return data;
   },
 
   async completeEncounter(encounterId: string) {
