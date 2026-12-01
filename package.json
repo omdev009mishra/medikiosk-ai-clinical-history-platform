@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "certs": "bash scripts/generate-dev-certs.sh"
+    "certs": "bash scripts/generate-dev-certs.sh",
+    "test": "node scratch/test_patient_deduplication.js && node scratch/test_hybrid_sync.js && node scratch/test_emergency_pipeline.js"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1128.0",

@@ -33,6 +33,7 @@ services:
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
     volumes:
       - medikiosk_data:/app/data
+      - medikiosk_uploads:/app/data/uploads
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:3000/api/ready"]
       interval: 15s
@@ -140,6 +141,8 @@ volumes:
   medikiosk_pgdata:
     driver: local
   medikiosk_data:
+    driver: local
+  medikiosk_uploads:
     driver: local
 
 networks:

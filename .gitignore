@@ -18,18 +18,18 @@ __pycache__/
 *$py.class
 
 # Scratch & Archives
-scratch/
+scratch/*
+!scratch/test_*.js
 *.zip
 
 # Local persistent data directory
 data/
 
-# Local development TLS certificates & private keys (never commit)
+# Local development TLS certificates, private keys & tooling (never commit)
 certs/
 *.pem
 *.key
 *.crt
 *.pfx
-
-
+.vercel/
 .vercel
