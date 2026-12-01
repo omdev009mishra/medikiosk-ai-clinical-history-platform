@@ -80,21 +80,10 @@ export const PatientKiosk: React.FC<PatientKioskProps> = ({ onOpenDoctorAuth, mo
     initEncounter(p.id);
   };
 
-  // Ensure patient exists if navigating forward
+  // Require patient identification/registration before consent or clinical interview
   useEffect(() => {
     if (currentStep >= 3 && !patient) {
-      const defaultPatient: Patient = {
-        id: 'PAT_001',
-        abhaId: '91-8273-4412-9012',
-        abhaAddress: 'ramesh.kumar54@abdm',
-        name: 'Ramesh Kumar',
-        age: 54,
-        gender: 'MALE',
-        phone: '+91 98765 43210',
-        address: 'House No. 42, Sector 12, RK Puram, New Delhi',
-        registeredAt: new Date().toISOString(),
-      };
-      setPatient(defaultPatient);
+      setCurrentStep(2);
     }
   }, [currentStep, patient]);
 

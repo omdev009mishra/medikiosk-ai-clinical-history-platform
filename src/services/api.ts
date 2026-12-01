@@ -12,7 +12,8 @@ import {
 // Set VITE_API_BASE_URL to the backend origin when the frontend is hosted separately.
 // Leave it unset for the combined Express + Vite Docker deployment.
 function resolveApiBase(): string {
-  let origin = ((typeof import.meta !== 'undefined' && import.meta?.env?.VITE_API_BASE_URL) || '').trim().replace(/\/+$/, '');
+  // Exact `import.meta.env.VITE_*` dot notation (without optional chaining) is required for Vite static replacement
+  let origin = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
   if (!origin) return '/api';
   // Strip trailing /api if provided by environment to prevent duplicate /api/api
   origin = origin.replace(/\/api$/, '');

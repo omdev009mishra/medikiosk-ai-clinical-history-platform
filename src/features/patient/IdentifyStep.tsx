@@ -81,12 +81,26 @@ export const IdentifyStep: React.FC<IdentifyStepProps> = ({ language, onPatientI
     setErrorMsg('');
     try {
       const res = await api.verifyABHA(abhaInput.trim());
-      if (res.success && res.data) {
-        onPatientIdentified(res.data);
-        setSuccessMsg(isHindi ? `आभा सत्यापित: ${res.data.name}` : `ABHA Verified: ${res.data.name}`);
-        setTimeout(() => onNext(), 400);
+      if (res.success && (res.data?.valid || res.data?.id || res.data?.patientDetails)) {
+        const details = res.data?.patientDetails || res.data;
+        const abhaIdVal = details?.abhaId || abhaInput.trim();
+        const regRes = await api.createPatient({
+          name: details?.name || `ABHA User (${abhaIdVal.slice(-4)})`,
+          age: details?.age || 35,
+          gender: details?.gender || 'MALE',
+          phone: details?.phone || '+91 90000 00000',
+          abhaId: abhaIdVal,
+          address: details?.address,
+        });
+        if (regRes.success && regRes.data) {
+          onPatientIdentified(regRes.data);
+          setSuccessMsg(isHindi ? `आभा सत्यापित: ${regRes.data.name}` : `ABHA Verified: ${regRes.data.name}`);
+          setTimeout(() => onNext(), 400);
+        } else {
+          setErrorMsg(regRes.error || 'Failed to establish verified ABHA patient session');
+        }
       } else {
-        setErrorMsg(res.error || (isHindi ? 'आभा संख्या नहीं मिली' : 'ABHA ID not found in ABDM registry'));
+        setErrorMsg(res.error || res.data?.message || (isHindi ? 'आभा संख्या नहीं मिली' : 'ABHA ID not found in ABDM registry'));
       }
     } catch (e: any) {
       setErrorMsg(e.message || 'Verification service error');
